@@ -13,7 +13,7 @@
 
 ## Запуск на Railway (пошагово)
 1. **Бот.** В Telegram откройте @BotFather → `/newbot` → придумайте имя и username → сохраните **токен**. Токен никому не показывайте.
-2. **GitHub.** Создайте аккаунт на github.com → New repository → название любое, **Private** → «uploading an existing file» → перетащите **содержимое папки `bot`** (папку `app` и файлы `requirements.txt`, `railway.json`, `README.md` и т. д.) → Commit changes.
+2. **GitHub.** Создайте аккаунт на github.com → New repository → название любое, **Private** → «uploading an existing file» → перетащите **все файлы из этого архива прямо в корень репозитория** (`main.py`, `db.py`, `seed.py`, `index.html`, `overlay.html`, `requirements.txt`, `railway.json` и т. д.; папок быть не должно) → Commit changes.
 3. **Railway.** Зайдите на railway.com → New Project → **Deploy from GitHub repo** → выберите свой репозиторий (при первом разе разрешите доступ GitHub).
 4. **База данных.** В проекте: **+ New → Database → Add PostgreSQL**. Дождитесь, пока она станет зелёной.
 5. **Переменные.** Откройте сервис с кодом → вкладка **Variables** → добавьте:
@@ -60,6 +60,6 @@
 ```
 pip install -r requirements.txt
 export BOT_TOKEN=...   (Windows: set BOT_TOKEN=...)
-uvicorn app.main:app --reload
+uvicorn main:app --reload
 ```
 Для входа через Telegram локально нужен https-адрес (например, ngrok) в `WEBAPP_URL`.

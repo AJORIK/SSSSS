@@ -24,8 +24,8 @@ from sqlalchemy import delete, func, inspect, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from .db import (Base, Click, KickAuth, Order, Project, Promo, Session, Setting, ShopItem, Task, Tx, User, UserTask, engine)
-from .seed import seed
+from db import (Base, Click, KickAuth, Order, Project, Promo, Session, Setting, ShopItem, Task, Tx, User, UserTask, engine)
+from seed import seed
 
 log = logging.getLogger("app")
 logging.basicConfig(level=logging.INFO)
@@ -267,7 +267,7 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/")
 async def index():
-    return FileResponse(Path(__file__).parent / "static" / "index.html")
+    return FileResponse(Path(__file__).parent / "index.html")
 
 
 @app.get("/health")
@@ -405,7 +405,7 @@ async def pending_orders():
 
 @app.get("/overlay")
 async def overlay_page():
-    return FileResponse(Path(__file__).parent / "static" / "overlay.html")
+    return FileResponse(Path(__file__).parent / "overlay.html")
 
 
 @app.get("/overlay/events")

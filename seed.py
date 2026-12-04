@@ -2,7 +2,7 @@ import os
 
 from sqlalchemy import func, select
 
-from .db import Project, Promo, Setting, ShopItem, Task
+from db import Project, Promo, Setting, ShopItem, Task
 
 P = [
     ("🐉", "DRAGON MONEY", "Кешбек", "200 ₽ на баланс после регистрации.", "dragonfart.inf",
