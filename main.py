@@ -1,0 +1,895 @@
+import asyncio
+import base64
+import hashlib
+import hmac
+import html
+import json
+import logging
+import os
+import secrets
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode
+
+import httpx
+from aiogram import Bot, Dispatcher
+from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.types import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from pydantic import BaseModel
+from sqlalchemy import delete, func, inspect, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from db import (Base, Click, KickAuth, Order, Project, Promo, Session, Setting, ShopItem, Task, Tx, User, UserTask, engine)
+from seed import seed
+
+log = logging.getLogger("app")
+logging.basicConfig(level=logging.INFO)
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+WEBAPP_URL = (os.getenv("WEBAPP_URL") or (f"https://{os.environ['RAILWAY_PUBLIC_DOMAIN']}" if os.getenv("RAILWAY_PUBLIC_DOMAIN") else "")).rstrip("/")
+ADMIN_NAMES = {x.strip().lstrip("@").lower() for x in os.getenv("ADMIN_USERNAMES", "luckybarber,suerde").split(",") if x.strip()}
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+LINK_DELAY = 8  # секунд между открытием ссылки и проверкой (защита от накрутки)
+KICK_ID = os.getenv("KICK_CLIENT_ID", "")
+KICK_SECRET = os.getenv("KICK_CLIENT_SECRET", "")
+KICK_REDIRECT = os.getenv("KICK_REDIRECT_URI") or (f"{WEBAPP_URL}/auth/kick/callback" if WEBAPP_URL else "")
+KICK_CHANNEL = os.getenv("KICK_CHANNEL_URL", "https://kick.com/fartbarber")
+KICK_UA = os.getenv("KICK_USER_AGENT") or "Mozilla/5.0 (compatible; FartovyFarmBot/1.0)"
+
+bot = Bot(BOT_TOKEN)
+dp = Dispatcher()
+BOT_USERNAME = ""
+
+
+# ---------- helpers ----------
+def is_admin(u: User) -> bool:
+    return bool(u.is_admin) or u.id in ADMIN_IDS
+
+
+def display(u: User) -> str:
+    return f"@{u.username}" if u.username else (u.first_name or str(u.id))
+
+
+async def get_setting(s, key, default):
+    r = await s.get(Setting, key)
+    return r.value if r else default
+
+
+async def set_setting(s, key, value):
+    r = await s.get(Setting, key)
+    if r:
+        r.value = value
+    else:
+        s.add(Setting(key=key, value=value))
+
+
+async def touch_user(s, tid, username, first_name) -> User:
+    u = await s.get(User, tid)
+    if not u:
+        u = User(id=tid, balance=0, ref_paid=False, is_admin=False)
+        s.add(u)
+    u.username, u.first_name = username, first_name
+    if username and username.lower() in ADMIN_NAMES:
+        u.is_admin = True  # username проверен подписью Telegram; дальше права держатся на ID
+    await s.commit()
+    return u
+
+
+async def notify(chat_id, text_):
+    try:
+        await bot.send_message(chat_id, text_)
+    except Exception as e:  # пользователь мог заблокировать бота
+        log.warning("notify %s failed: %s", chat_id, e)
+
+
+async def admin_ids(s):
+    return set(ADMIN_IDS) | set((await s.execute(select(User.id).where(User.is_admin.is_(True)))).scalars())
+
+
+async def notify_admins(s, text_):
+    for i in await admin_ids(s):
+        await notify(i, text_)
+
+
+async def pay(s, uid, amount, reason):
+    u = await s.get(User, uid, with_for_update=True)
+    u.balance += amount
+    s.add(Tx(user_id=uid, amount=amount, reason=reason[:300]))
+
+
+async def finish_task(s, user: User, task: Task, ut: UserTask):
+    """Начисляет награду; рефереру платим один раз — после первого выполненного задания друга."""
+    notes = []
+    ut.status = "done"
+    await pay(s, user.id, task.reward, f"Задание: {task.title}")
+    if user.referrer_id and not user.ref_paid:
+        user.ref_paid = True
+        reward = int(await get_setting(s, "ref_reward", "50"))
+        if reward > 0 and await s.get(User, user.referrer_id):
+            await pay(s, user.referrer_id, reward, f"Приглашён друг: {display(user)}")
+            notes.append((user.referrer_id, f"🎉 Ваш друг {display(user)} выполнил первое задание. Вам +{reward} монет!"))
+    return notes
+
+
+async def is_member(chat_id: str, uid: int) -> bool:
+    try:
+        cid = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
+        m = await bot.get_chat_member(cid, uid)
+        return m.status in ("member", "administrator", "creator")
+    except Exception as e:
+        log.warning("get_chat_member failed: %s", e)
+        return False
+
+
+def verify_init_data(init_data: str) -> dict:
+    pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+    recv = pairs.pop("hash", None)
+    if not recv:
+        raise HTTPException(401, "Нет подписи Telegram")
+    check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc, recv):
+        raise HTTPException(401, "Неверная подпись")
+    if time.time() - int(pairs.get("auth_date", "0")) > 86400:
+        raise HTTPException(401, "Сессия устарела, откройте приложение заново")
+    return json.loads(pairs["user"])
+
+
+async def get_session():
+    async with Session() as s:
+        yield s
+
+
+async def current_user(authorization: str = Header(""), s: AsyncSession = Depends(get_session)) -> User:
+    if not authorization.startswith("tma "):
+        raise HTTPException(401, "Откройте приложение через Telegram")
+    d = verify_init_data(authorization[4:])
+    return await touch_user(s, d["id"], d.get("username"), d.get("first_name"))
+
+
+async def admin_user(user: User = Depends(current_user)) -> User:
+    if not is_admin(user):
+        raise HTTPException(403, "Нет доступа")
+    return user
+
+
+async def migrate(conn):
+    """Добавляет новые колонки в уже существующую базу (create_all их не добавляет)."""
+    cols = {c["name"] for c in await conn.run_sync(lambda c: inspect(c).get_columns("users"))}
+    if "kick_id" not in cols:
+        await conn.execute(text("ALTER TABLE users ADD COLUMN kick_id BIGINT"))
+        await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_users_kick_id ON users (kick_id)"))
+    if "kick_name" not in cols:
+        await conn.execute(text("ALTER TABLE users ADD COLUMN kick_name VARCHAR(100)"))
+    scols = {c["name"] for c in await conn.run_sync(lambda c: inspect(c).get_columns("shop_items"))}
+    if "alert" not in scols:
+        await conn.execute(text("ALTER TABLE shop_items ADD COLUMN alert BOOLEAN DEFAULT FALSE"))
+    if "instruction" not in scols:
+        await conn.execute(text("ALTER TABLE shop_items ADD COLUMN instruction TEXT DEFAULT ''"))
+
+
+async def ensure_kick_task(s):
+    if not (await s.execute(select(func.count()).select_from(Task).where(Task.kind == "kick"))).scalar():
+        s.add(Task(ico="🟢", title="Войти через Kick", reward=100, kind="kick", sort=0,
+                   descr="Подключите аккаунт Kick: это защита от мультиаккаунтов и доступ к бонусам со стримов."))
+        await s.commit()
+
+
+async def ensure_overlay_key(s):
+    if not await get_setting(s, "overlay_key", ""):
+        await set_setting(s, "overlay_key", secrets.token_urlsafe(16))
+        await s.commit()
+
+
+async def make_kick_url(s, tg_id: int) -> str:
+    if not (KICK_ID and KICK_SECRET and KICK_REDIRECT):
+        raise HTTPException(503, "Вход через Kick не настроен")
+    await s.execute(delete(KickAuth).where(KickAuth.created < datetime.utcnow() - timedelta(minutes=15)))
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(24)
+    s.add(KickAuth(state=state, tg_id=tg_id, verifier=verifier))
+    await s.commit()
+    q = urlencode({"client_id": KICK_ID, "response_type": "code", "redirect_uri": KICK_REDIRECT, "scope": "user:read",
+                   "code_challenge": challenge, "code_challenge_method": "S256", "state": state})
+    return f"https://id.kick.com/oauth/authorize?{q}"
+
+
+def result_page(title: str, text_: str, ok: bool = True) -> HTMLResponse:
+    return HTMLResponse(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<body style='font-family:system-ui;background:#0b0614;color:#fff;display:grid;place-items:center;min-height:100vh;margin:0;text-align:center;padding:20px'>"
+        f"<div><div style='font-size:56px'>{'✅' if ok else '⚠️'}</div><h2>{html.escape(title)}</h2><p style='color:#b9a8dc'>{html.escape(text_)}</p></div>")
+
+
+# ---------- serializers ----------
+def j_project(p):
+    return {"id": p.id, "ico": p.ico, "name": p.name, "cat": p.cat, "desc": p.descr, "url": p.url,
+            "promos": [{"c": x.code, "d": x.descr, "e": x.expires} for x in p.promos]}
+
+
+def j_task(t, status=None, admin=False):
+    d = {"id": t.id, "ico": t.ico, "t": t.title, "d": t.descr, "r": t.reward, "u": t.url, "kind": t.kind, "status": status}
+    if admin:
+        d["chat_id"] = t.chat_id
+    return d
+
+
+def j_shop(i, admin=False):
+    d = {"id": i.id, "ico": i.ico, "n": i.name, "d": i.descr, "p": i.price, "s": i.stock, "alert": bool(i.alert)}
+    if admin:
+        d["instruction"] = i.instruction
+    return d
+
+
+async def all_projects(s):
+    return (await s.execute(select(Project).options(selectinload(Project.promos)).order_by(Project.sort, Project.id))).scalars().all()
+
+
+# ---------- app ----------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global BOT_USERNAME
+    async with engine.begin() as c:
+        await c.run_sync(Base.metadata.create_all)
+        await migrate(c)
+    async with Session() as s:
+        await seed(s)
+        await ensure_kick_task(s)
+        await ensure_overlay_key(s)
+    BOT_USERNAME = (await bot.get_me()).username
+    await bot.delete_webhook(drop_pending_updates=True)
+    if WEBAPP_URL:
+        try:
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Открыть", web_app=WebAppInfo(url=WEBAPP_URL)))
+        except Exception as e:
+            log.warning("menu button: %s", e)
+    try:
+        await bot.set_my_commands([BotCommand(command="start", description="Открыть приложение"),
+                                   BotCommand(command="stream", description="Смотреть стрим на Kick"),
+                                   BotCommand(command="kick", description="Привязать аккаунт Kick")])
+    except Exception as e:
+        log.warning("set_my_commands: %s", e)
+    poll = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
+    yield
+    poll.cancel()
+    await bot.session.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/")
+async def index():
+    return FileResponse(Path(__file__).parent / "index.html")
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+@app.get("/api/bootstrap")
+async def bootstrap(user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    uts = {ut.task_id: ut.status for ut in (await s.execute(select(UserTask).where(UserTask.user_id == user.id))).scalars()}
+    tasks = (await s.execute(select(Task).order_by(Task.sort, Task.id))).scalars().all()
+    shop = (await s.execute(select(ShopItem).order_by(ShopItem.id))).scalars().all()
+    hist = (await s.execute(select(Tx).where(Tx.user_id == user.id).order_by(Tx.id.desc()).limit(20))).scalars().all()
+    invited = (await s.execute(select(func.count()).select_from(User).where(User.referrer_id == user.id))).scalar()
+    return {
+        "user": {"id": user.id, "balance": user.balance, "invited": invited,
+                 "ref_link": f"https://t.me/{BOT_USERNAME}?start=ref_{user.id}", "kick": user.kick_name},
+        "admin": is_admin(user),
+        "kick_channel": KICK_CHANNEL,
+        "require_kick": await get_setting(s, "require_kick", "0") == "1",
+        "ref_reward": int(await get_setting(s, "ref_reward", "50")),
+        "projects": [j_project(p) for p in await all_projects(s)],
+        "tasks": [j_task(t, uts.get(t.id)) for t in tasks],
+        "shop": [j_shop(i) for i in shop],
+        "history": [{"a": h.amount, "w": h.reason, "d": h.created.strftime("%d.%m.%Y")} for h in hist],
+    }
+
+
+@app.post("/api/projects/{pid}/click")
+async def project_click(pid: int, user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    if not await s.get(Project, pid):
+        raise HTTPException(404, "Проект не найден")
+    s.add(Click(user_id=user.id, project_id=pid))
+    await s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{tid}/start")
+async def task_start(tid: int, user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    if not await s.get(Task, tid):
+        raise HTTPException(404, "Задание не найдено")
+    ut = (await s.execute(select(UserTask).where(UserTask.user_id == user.id, UserTask.task_id == tid))).scalar_one_or_none()
+    if not ut:
+        s.add(UserTask(user_id=user.id, task_id=tid, status="started", started_at=datetime.utcnow()))
+        await s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/tasks/{tid}/complete")
+async def task_complete(tid: int, user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    task = await s.get(Task, tid)
+    if not task:
+        raise HTTPException(404, "Задание не найдено")
+    ut = (await s.execute(select(UserTask).where(UserTask.user_id == user.id, UserTask.task_id == tid).with_for_update())).scalar_one_or_none()
+    if not ut and task.kind == "kick":
+        ut = UserTask(user_id=user.id, task_id=tid, status="started")
+        s.add(ut)
+        await s.flush()
+    if not ut:
+        raise HTTPException(400, "Сначала откройте задание")
+    if ut.status == "done":
+        raise HTTPException(400, "Уже выполнено")
+    if ut.status == "pending":
+        raise HTTPException(400, "Заявка уже на проверке")
+    if task.kind == "sub":
+        if not task.chat_id:
+            raise HTTPException(400, "Проверка подписки не настроена")
+        if not await is_member(task.chat_id, user.id):
+            raise HTTPException(400, "Подписка не найдена — подпишитесь и нажмите ещё раз")
+    elif task.kind == "kick":
+        if not user.kick_id:
+            raise HTTPException(400, "Сначала подключите Kick в профиле")
+    elif task.kind == "link":
+        wait = LINK_DELAY - (datetime.utcnow() - ut.started_at).total_seconds()
+        if wait > 0:
+            raise HTTPException(400, f"Подождите ещё {int(wait) + 1} сек")
+    else:  # manual
+        ut.status = "pending"
+        await s.commit()
+        await notify_admins(s, f"📝 Новая заявка: {display(user)} — «{task.title}». Подтвердите в админ-панели.")
+        return {"message": "Заявка отправлена на проверку"}
+    notes = await finish_task(s, user, task, ut)
+    await s.commit()
+    for n in notes:
+        await notify(*n)
+    return {"message": f"+{task.reward} монет"}
+
+
+@app.post("/api/shop/{iid}/buy")
+async def shop_buy(iid: int, user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    item = await s.get(ShopItem, iid, with_for_update=True)
+    if not item:
+        raise HTTPException(404, "Товар не найден")
+    u = await s.get(User, user.id, with_for_update=True)
+    if await get_setting(s, "require_kick", "0") == "1" and not u.kick_id:
+        raise HTTPException(400, "Для покупок подключите Kick в профиле")
+    if item.stock < 1:
+        raise HTTPException(400, "Товар закончился")
+    if u.balance < item.price:
+        raise HTTPException(400, "Недостаточно монет")
+    u.balance -= item.price
+    item.stock -= 1
+    o = Order(user_id=u.id, item_id=item.id, item_name=item.name, price=item.price)
+    s.add(o)
+    s.add(Tx(user_id=u.id, amount=-item.price, reason=f"Покупка: {item.name}"))
+    await s.commit()
+    await notify_admins(s, f"🛍 Новый заказ #{o.id}: {item.name} ({item.price} монет) от {display(u)} (id {u.id})")
+    if item.alert:
+        overlay_push({"type": "order", "order": order_json(o, u, item)})
+        await notify(u.id, f"📺 Ваша покупка «{item.name}» появится в эфире! Смотрите на Kick: {KICK_CHANNEL}")
+        return {"message": "Заказ оформлен! Покупка появится на стриме — следите за эфиром."}
+    return {"message": "Заказ оформлен! Мы свяжемся с вами в Telegram."}
+
+
+# ---------- overlay for OBS ----------
+OVERLAY_CLIENTS: set = set()
+
+
+def overlay_push(event: dict):
+    for q in list(OVERLAY_CLIENTS):
+        q.put_nowait(event)
+
+
+def order_json(o, u, i):
+    return {"id": o.id, "user": u.kick_name or display(u), "item": o.item_name, "ico": i.ico, "instruction": i.instruction}
+
+
+async def pending_orders():
+    async with Session() as s:
+        rows = (await s.execute(select(Order, User, ShopItem).join(User, User.id == Order.user_id)
+                                .join(ShopItem, ShopItem.id == Order.item_id)
+                                .where(Order.status == "new", ShopItem.alert.is_(True)).order_by(Order.id).limit(30))).all()
+    return [order_json(o, u, i) for o, u, i in rows]
+
+
+@app.get("/overlay")
+async def overlay_page():
+    return FileResponse(Path(__file__).parent / "overlay.html")
+
+
+@app.get("/overlay/events")
+async def overlay_events(key: str = ""):
+    async with Session() as s:
+        if not key or key != await get_setting(s, "overlay_key", ""):
+            raise HTTPException(403, "bad key")
+    q: asyncio.Queue = asyncio.Queue()
+    OVERLAY_CLIENTS.add(q)
+
+    async def gen():
+        try:
+            yield "retry: 3000\n\n"
+            yield f"data: {json.dumps({'type': 'queue', 'orders': await pending_orders()}, ensure_ascii=False)}\n\n"
+            while True:
+                try:
+                    ev = await asyncio.wait_for(q.get(), 20)
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            OVERLAY_CLIENTS.discard(q)
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------- Kick login ----------
+@app.post("/api/kick/start")
+async def kick_start(user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    if user.kick_id:
+        raise HTTPException(400, "Kick уже подключён")
+    return {"url": await make_kick_url(s, user.id)}
+
+
+@app.get("/auth/kick/callback")
+async def kick_callback(code: str = "", state: str = "", error: str = "", s: AsyncSession = Depends(get_session)):
+    ka = await s.get(KickAuth, state) if state else None
+    if ka:
+        await s.delete(ka)  # состояние одноразовое
+        await s.commit()
+    if error or not code or not ka or ka.created < datetime.utcnow() - timedelta(minutes=10):
+        return result_page("Не удалось войти", "Ссылка устарела или вход отменён. Вернитесь в Telegram и попробуйте снова.", False)
+    try:
+        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": KICK_UA}) as c:
+            r = await c.post("https://id.kick.com/oauth/token", data={
+                "grant_type": "authorization_code", "client_id": KICK_ID, "client_secret": KICK_SECRET,
+                "code": code, "redirect_uri": KICK_REDIRECT, "code_verifier": ka.verifier})
+            r.raise_for_status()
+            token = r.json()["access_token"]
+            r = await c.get("https://api.kick.com/public/v1/users", headers={"Authorization": f"Bearer {token}"})
+            r.raise_for_status()
+            data = r.json()
+        data = data.get("data", data)
+        if isinstance(data, list):
+            data = data[0]
+        kid, kname = int(data["user_id"]), str(data.get("name") or data["user_id"])
+    except Exception as e:
+        log.warning("kick oauth failed: %s", e)
+        return result_page("Kick не ответил", "Не удалось получить профиль Kick. Попробуйте позже.", False)
+    user = await s.get(User, ka.tg_id)
+    other = (await s.execute(select(User).where(User.kick_id == kid, User.id != ka.tg_id))).scalar_one_or_none()
+    if other:
+        return result_page("Этот Kick уже подключён", "Аккаунт Kick привязан к другому пользователю Telegram.", False)
+    if user.kick_id and user.kick_id != kid:
+        return result_page("Уже подключён другой Kick", "Смена аккаунта доступна через администратора.", False)
+    user.kick_id, user.kick_name = kid, kname
+    try:
+        await s.commit()
+    except Exception:
+        await s.rollback()
+        return result_page("Не удалось привязать", "Этот Kick уже используется.", False)
+    await notify(user.id, f"✅ Kick подключён: {kname}")
+    return result_page("Kick подключён", f"Аккаунт {kname} привязан. Вернитесь в Telegram.")
+
+
+# ---------- admin ----------
+class ProjectIn(BaseModel):
+    ico: str = "🎁"
+    name: str
+    cat: str = "Прочее"
+    desc: str = ""
+    url: str = ""
+    promos: list[dict] = []
+
+
+class TaskIn(BaseModel):
+    ico: str = "✅"
+    t: str
+    d: str = ""
+    r: int = 50
+    u: str = ""
+    kind: str = "link"
+    chat_id: str = ""
+
+
+class ShopIn(BaseModel):
+    ico: str = "🎁"
+    n: str
+    d: str = ""
+    p: int = 100
+    s: int = 1
+    alert: bool = False
+    instruction: str = ""
+
+
+class SettingsIn(BaseModel):
+    ref_reward: int
+    require_kick: bool = False
+
+
+class StatusIn(BaseModel):
+    status: str
+
+
+class BalanceIn(BaseModel):
+    amount: int
+    reason: str = "Корректировка админом"
+
+
+def apply_project(p, b: ProjectIn):
+    p.ico, p.name, p.cat, p.descr, p.url = b.ico, b.name, b.cat, b.desc, b.url
+    p.promos = [Promo(code=str(x.get("c", "—")), descr=str(x.get("d", "")), expires=str(x.get("e", ""))) for x in b.promos]
+
+
+def apply_task(t, b: TaskIn):
+    if b.kind not in ("link", "sub", "manual", "kick"):
+        raise HTTPException(400, "Неверный тип задания")
+    t.ico, t.title, t.descr, t.reward, t.url, t.kind, t.chat_id = b.ico, b.t, b.d, b.r, b.u, b.kind, b.chat_id.strip()
+
+
+def apply_shop(i, b: ShopIn):
+    i.ico, i.name, i.descr, i.price, i.stock = b.ico, b.n, b.d, max(0, b.p), max(0, b.s)
+    i.alert, i.instruction = b.alert, b.instruction
+
+
+@app.get("/api/admin/data")
+async def admin_data(_: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    tasks = (await s.execute(select(Task).order_by(Task.sort, Task.id))).scalars().all()
+    shop = (await s.execute(select(ShopItem).order_by(ShopItem.id))).scalars().all()
+    claims = (await s.execute(select(UserTask, User, Task).join(User, User.id == UserTask.user_id)
+                              .join(Task, Task.id == UserTask.task_id).where(UserTask.status == "pending").order_by(UserTask.id))).all()
+    orders = (await s.execute(select(Order, User).join(User, User.id == Order.user_id).order_by(Order.id.desc()).limit(50))).all()
+    return {
+        "projects": [j_project(p) for p in await all_projects(s)],
+        "tasks": [j_task(t, admin=True) for t in tasks],
+        "shop": [j_shop(i, admin=True) for i in shop],
+        "claims": [{"id": ut.id, "user": display(u), "title": t.title} for ut, u, t in claims],
+        "orders": [{"id": o.id, "user": display(u), "uid": u.id, "item": o.item_name, "price": o.price, "status": o.status, "kick": u.kick_name} for o, u in orders],
+        "overlay_url": f"{WEBAPP_URL}/overlay?key={await get_setting(s, 'overlay_key', '')}",
+        "require_kick": await get_setting(s, "require_kick", "0") == "1",
+        "ref_reward": int(await get_setting(s, "ref_reward", "50")),
+    }
+
+
+@app.post("/api/admin/projects")
+async def project_add(b: ProjectIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    p = Project(sort=int(time.time()))
+    apply_project(p, b)
+    s.add(p)
+    await s.commit()
+    return {"id": p.id}
+
+
+@app.put("/api/admin/projects/{pid}")
+async def project_edit(pid: int, b: ProjectIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    p = await s.get(Project, pid, options=[selectinload(Project.promos)])
+    if not p:
+        raise HTTPException(404)
+    apply_project(p, b)
+    await s.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/admin/projects/{pid}")
+async def project_del(pid: int, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    p = await s.get(Project, pid, options=[selectinload(Project.promos)])
+    if p:
+        await s.delete(p)
+        await s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/admin/tasks")
+async def task_add(b: TaskIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    t = Task(sort=int(time.time()))
+    apply_task(t, b)
+    s.add(t)
+    await s.commit()
+    return {"id": t.id}
+
+
+@app.put("/api/admin/tasks/{tid}")
+async def task_edit(tid: int, b: TaskIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    t = await s.get(Task, tid)
+    if not t:
+        raise HTTPException(404)
+    apply_task(t, b)
+    await s.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/admin/tasks/{tid}")
+async def task_del(tid: int, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    await s.execute(delete(UserTask).where(UserTask.task_id == tid))
+    await s.execute(delete(Task).where(Task.id == tid))
+    await s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/admin/shop")
+async def shop_add(b: ShopIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    i = ShopItem()
+    apply_shop(i, b)
+    s.add(i)
+    await s.commit()
+    return {"id": i.id}
+
+
+@app.put("/api/admin/shop/{iid}")
+async def shop_edit(iid: int, b: ShopIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    i = await s.get(ShopItem, iid)
+    if not i:
+        raise HTTPException(404)
+    apply_shop(i, b)
+    await s.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/admin/shop/{iid}")
+async def shop_del(iid: int, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    await s.execute(delete(ShopItem).where(ShopItem.id == iid))
+    await s.commit()
+    return {"ok": True}
+
+
+@app.post("/api/admin/claims/{cid}/{action}")
+async def claim_action(cid: int, action: str, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    ut = await s.get(UserTask, cid, with_for_update=True)
+    if not ut or ut.status != "pending":
+        raise HTTPException(400, "Заявка не найдена")
+    task, user = await s.get(Task, ut.task_id), await s.get(User, ut.user_id)
+    notes = []
+    if action == "approve":
+        notes = await finish_task(s, user, task, ut)
+        notes.append((user.id, f"✅ Заявка «{task.title}» одобрена. +{task.reward} монет!"))
+    else:
+        await s.delete(ut)  # можно выполнить заново
+        notes.append((user.id, f"❌ Заявка «{task.title}» отклонена. Проверьте условия и попробуйте снова."))
+    await s.commit()
+    for n in notes:
+        await notify(*n)
+    return {"ok": True}
+
+
+@app.post("/api/admin/orders/{oid}/status")
+async def order_status(oid: int, b: StatusIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    o = await s.get(Order, oid, with_for_update=True)
+    if not o or o.status != "new" or b.status not in ("done", "canceled"):
+        raise HTTPException(400, "Нельзя изменить заказ")
+    o.status = b.status
+    if b.status == "canceled":
+        await pay(s, o.user_id, o.price, f"Возврат за заказ #{o.id}")
+        item = await s.get(ShopItem, o.item_id)
+        if item:
+            item.stock += 1
+    await s.commit()
+    overlay_push({"type": "done", "id": o.id})
+    await notify(o.user_id, f"📦 Заказ #{o.id} «{o.item_name}»: " + ("выдан ✅" if b.status == "done" else "отменён, монеты возвращены"))
+    return {"ok": True}
+
+
+@app.post("/api/admin/settings")
+async def settings_save(b: SettingsIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    await set_setting(s, "ref_reward", str(max(0, b.ref_reward)))
+    await set_setting(s, "require_kick", "1" if b.require_kick else "0")
+    await s.commit()
+    return {"ok": True}
+
+
+async def _num(s, stmt) -> int:
+    return int((await s.execute(stmt)).scalar() or 0)
+
+
+@app.get("/api/admin/stats")
+async def admin_stats(_: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    day = datetime.utcnow() - timedelta(days=1)
+    rows = (await s.execute(select(Project.name, func.count(Click.id), func.count(func.distinct(Click.user_id)))
+                            .join(Click, Click.project_id == Project.id, isouter=True)
+                            .group_by(Project.id, Project.name).order_by(func.count(Click.id).desc()))).all()
+    return {
+        "users": await _num(s, select(func.count()).select_from(User)),
+        "new24": await _num(s, select(func.count()).select_from(User).where(User.created >= day)),
+        "balance": await _num(s, select(func.coalesce(func.sum(User.balance), 0))),
+        "issued": await _num(s, select(func.coalesce(func.sum(Tx.amount), 0)).where(Tx.amount > 0)),
+        "spent": -await _num(s, select(func.coalesce(func.sum(Tx.amount), 0)).where(Tx.amount < 0)),
+        "orders": await _num(s, select(func.count()).select_from(Order)),
+        "orders_new": await _num(s, select(func.count()).select_from(Order).where(Order.status == "new")),
+        "clicks": await _num(s, select(func.count()).select_from(Click)),
+        "clicks24": await _num(s, select(func.count()).select_from(Click).where(Click.created >= day)),
+        "projects": [{"name": n, "clicks": c, "users": u} for n, c, u in rows],
+    }
+
+
+@app.get("/api/admin/users")
+async def admin_users(q: str = "", sort: str = "new", _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    cond = []
+    q = q.strip().lstrip("@")
+    if q:
+        like = f"%{q}%"
+        c = [User.username.ilike(like), User.first_name.ilike(like), User.kick_name.ilike(like)]
+        if q.isdigit():
+            c.append(User.id == int(q))
+        cond.append(or_(*c))
+    total = await _num(s, select(func.count()).select_from(User).where(*cond))
+    order = User.balance.desc() if sort == "bal" else User.created.desc()
+    users = (await s.execute(select(User).where(*cond).order_by(order).limit(30))).scalars().all()
+    ids = [u.id for u in users]
+
+    async def grp(col):
+        if not ids:
+            return {}
+        return dict((await s.execute(select(col, func.count()).where(col.in_(ids)).group_by(col))).all())
+
+    orders, clicks, invited = await grp(Order.user_id), await grp(Click.user_id), await grp(User.referrer_id)
+    return {"total": total, "users": [{
+        "id": u.id, "name": display(u), "kick": u.kick_name, "balance": u.balance,
+        "orders": orders.get(u.id, 0), "clicks": clicks.get(u.id, 0), "invited": invited.get(u.id, 0)} for u in users]}
+
+
+@app.get("/api/admin/users/{uid}")
+async def admin_user_detail(uid: int, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    u = await s.get(User, uid)
+    if not u:
+        raise HTTPException(404, "Пользователь не найден")
+    tx = (await s.execute(select(Tx).where(Tx.user_id == uid).order_by(Tx.id.desc()).limit(30))).scalars().all()
+    orders = (await s.execute(select(Order).where(Order.user_id == uid).order_by(Order.id.desc()).limit(20))).scalars().all()
+    clicks = (await s.execute(select(Project.name, func.count(Click.id), func.max(Click.created))
+                              .join(Click, Click.project_id == Project.id).where(Click.user_id == uid)
+                              .group_by(Project.id, Project.name).order_by(func.count(Click.id).desc()))).all()
+    f = "%d.%m.%Y %H:%M"
+    return {
+        "user": {"id": u.id, "name": display(u), "kick": u.kick_name, "balance": u.balance, "created": u.created.strftime(f)},
+        "tx": [{"a": t.amount, "w": t.reason, "d": t.created.strftime(f)} for t in tx],
+        "orders": [{"id": o.id, "item": o.item_name, "price": o.price, "status": o.status, "date": o.created.strftime(f)} for o in orders],
+        "clicks": [{"name": n, "count": c, "last": d.strftime(f)} for n, c, d in clicks],
+    }
+
+
+@app.post("/api/admin/users/{uid}/balance")
+async def admin_balance(uid: int, b: BalanceIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    u = await s.get(User, uid, with_for_update=True)
+    if not u:
+        raise HTTPException(404, "Пользователь не найден")
+    if b.amount == 0 or abs(b.amount) > 1_000_000 or u.balance + b.amount < 0:
+        raise HTTPException(400, "Недопустимая сумма")
+    await pay(s, uid, b.amount, f"{b.reason} (админ)")
+    await s.commit()
+    await notify(uid, f"💰 Баланс изменён: {b.amount:+d} монет. {b.reason}")
+    return {"ok": True}
+
+
+@app.post("/api/admin/overlay/test")
+async def overlay_test(_: User = Depends(admin_user)):
+    overlay_push({"type": "order", "test": True, "order": {"id": 0, "user": "Тест_Зритель", "item": "Бонус на стриме «50/50 плюса»", "ico": "🎬", "instruction": "Это тестовое оповещение — оверлей работает."}})
+    return {"clients": len(OVERLAY_CLIENTS)}
+
+
+@app.post("/api/admin/overlay/regenerate")
+async def overlay_regen(_: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    await set_setting(s, "overlay_key", secrets.token_urlsafe(16))
+    await s.commit()
+    return {"ok": True}
+
+
+# ---------- bot ----------
+async def bot_is_admin(s, uid):
+    u = await s.get(User, uid)
+    return uid in ADMIN_IDS or bool(u and u.is_admin)
+
+
+@dp.message(CommandStart())
+async def cmd_start(m: Message, command: CommandObject):
+    async with Session() as s:
+        existed = await s.get(User, m.from_user.id)
+        u = await touch_user(s, m.from_user.id, m.from_user.username, m.from_user.first_name)
+        arg = command.args or ""
+        if arg.startswith("ref_") and not existed and u.referrer_id is None:
+            rid = int(arg[4:]) if arg[4:].isdigit() else 0
+            if rid and rid != u.id and await s.get(User, rid):
+                u.referrer_id = rid
+                await s.commit()
+    rows = []
+    if WEBAPP_URL:
+        rows.append([InlineKeyboardButton(text="🚪 Войти в логово", web_app=WebAppInfo(url=WEBAPP_URL))])
+    rows.append([InlineKeyboardButton(text="📺 Смотреть стрим на Kick", url=KICK_CHANNEL)])
+    await m.answer("Добро пожаловать в «Фартовый фарм»! 🎰\nПромокоды партнёров, задания за монеты и магазин призов — всё внутри.\n\n📺 Стрим идёт на Kick — заходите смотреть!",
+                   reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@dp.message(Command("stream"))
+async def cmd_stream(m: Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📺 Смотреть на Kick", url=KICK_CHANNEL)]])
+    await m.answer("Стрим на Kick — заходите, там бонусы, розыгрыши и активности в эфире!", reply_markup=kb)
+
+
+@dp.message(Command("kick"))
+async def cmd_kick(m: Message):
+    async with Session() as s:
+        u = await touch_user(s, m.from_user.id, m.from_user.username, m.from_user.first_name)
+        if u.kick_id:
+            return await m.answer(f"Kick уже подключён: {u.kick_name} ✅")
+        try:
+            url = await make_kick_url(s, m.from_user.id)
+        except HTTPException as e:
+            return await m.answer(str(e.detail))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🟢 Войти через Kick", url=url)]])
+    await m.answer("Нажмите кнопку, войдите в Kick и разрешите доступ к профилю (бот видит только ваше имя). Ссылка действует 10 минут.", reply_markup=kb)
+
+
+@dp.message(Command("id"))
+async def cmd_id(m: Message):
+    await m.answer(f"Ваш Telegram ID: {m.from_user.id}")
+
+
+@dp.message(Command("addadmin"))
+async def cmd_addadmin(m: Message, command: CommandObject):
+    async with Session() as s:
+        if not await bot_is_admin(s, m.from_user.id):
+            return
+        if not (command.args or "").strip().isdigit():
+            return await m.answer("Использование: /addadmin <числовой ID>")
+        uid = int(command.args.strip())
+        u = await s.get(User, uid)
+        if not u:
+            u = User(id=uid, balance=0, ref_paid=False)
+            s.add(u)
+        u.is_admin = True
+        await s.commit()
+    await m.answer(f"✅ {uid} теперь админ")
+
+
+@dp.message(Command("deladmin"))
+async def cmd_deladmin(m: Message, command: CommandObject):
+    async with Session() as s:
+        if not await bot_is_admin(s, m.from_user.id):
+            return
+        if not (command.args or "").strip().isdigit():
+            return await m.answer("Использование: /deladmin <числовой ID>")
+        u = await s.get(User, int(command.args.strip()))
+        if u:
+            u.is_admin = False
+            await s.commit()
+    await m.answer("Готово. Админов из ADMIN_USERNAMES/ADMIN_IDS нужно убирать в настройках Railway.")
+
+
+@dp.message(Command("unlinkkick"))
+async def cmd_unlinkkick(m: Message, command: CommandObject):
+    async with Session() as s:
+        if not await bot_is_admin(s, m.from_user.id):
+            return
+        if not (command.args or "").strip().isdigit():
+            return await m.answer("Использование: /unlinkkick <Telegram ID>")
+        u = await s.get(User, int(command.args.strip()))
+        if u:
+            u.kick_id = u.kick_name = None
+            await s.commit()
+    await m.answer("Kick отвязан.")
+
+
+@dp.message(Command("broadcast"))
+async def cmd_broadcast(m: Message, command: CommandObject):
+    async with Session() as s:
+        if not await bot_is_admin(s, m.from_user.id):
+            return
+        text_ = (command.args or "").strip()
+        if not text_:
+            return await m.answer("Использование: /broadcast текст рассылки")
+        ids = (await s.execute(select(User.id))).scalars().all()
+    ok = 0
+    for i in ids:
+        try:
+            await bot.send_message(i, text_)
+            ok += 1
+        except Exception:
+            pass
+        await asyncio.sleep(0.06)
+    await m.answer(f"Рассылка завершена: доставлено {ok} из {len(ids)}")
