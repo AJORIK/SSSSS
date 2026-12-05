@@ -87,6 +87,8 @@ h2{font-size:16px;margin:16px 0 8px}
 .st span{flex:none;width:20px;height:20px;border-radius:50%;background:#2a1a45;display:grid;place-items:center;font-size:11px}
 .spin{flex:none;width:18px;height:18px;border:2px solid #7a5cc0;border-top-color:transparent;border-radius:50%;animation:sp 1s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}
+.live{display:inline-block;width:10px;height:10px;border-radius:50%;background:#ff3b5c;box-shadow:0 0 10px #ff3b5c;animation:pu 1.2s infinite;margin-right:4px}
+@keyframes pu{50%{opacity:.35}}
 </style>
 </head>
 <body><div id="scene" aria-hidden="true"></div>
@@ -107,18 +109,20 @@ h2{font-size:16px;margin:16px 0 8px}
 var tg=window.Telegram&&window.Telegram.WebApp;
 if(tg){try{tg.ready();tg.expand()}catch(e){}}
 var INIT=tg?tg.initData:'';
-var D={user:{balance:0,invited:0,ref_link:'',kick:null},projects:[],tasks:[],shop:[],history:[],ref_reward:50,admin:false,kick_channel:'',require_kick:false},A=null;
-var tab='projects',cat='Все',open=null,at='projects',dl=-1,CATS=[],CODES=[],ST=null,US=null,UQ='',KURL='',kpoll=null;
+var D={user:{balance:0,invited:0,ref_link:'',kick:null},projects:[],tasks:[],shop:[],history:[],contests:[],live:{on:false},code:null,top:{list:[],me:{rank:null,count:0},prizes:'',since:''},coop:'',captcha_ok:true,ref_need_kick:false,ref_reward:50,admin:false,kick_channel:'',require_kick:false},A=null;
+var tab='projects',tsub='tasks',cat='Все',open=null,at='projects',dl=-1,CATS=[],CODES=[],ST=null,US=null,UQ='',KURL='',kpoll=null;
 var DISC='<p class="m" style="text-align:center;padding:10px 6px 4px">🔞 Только для 18+. Условия бонусов устанавливают партнёры. Азартные игры связаны с риском — играйте ответственно.</p>';
 var KINDS=[['link','Ссылка (автозасчёт через 8 сек)'],['sub','Подписка (бот проверяет)'],['manual','Ручная проверка админом'],['kick','Подключение Kick (автозасчёт)']];
 var FORMS={projects:[['ico','Эмодзи'],['name','Название'],['cat','Категория'],['desc','Описание','area'],['url','Ссылка'],['promos','Промокоды (по строке: код | описание | срок)','area']],
 tasks:[['ico','Эмодзи'],['t','Название'],['d','Описание','area'],['r','Награда, монет','num'],['kind','Тип проверки','sel'],['u','Ссылка'],['chat_id','Канал/чат для проверки подписки (@имя)']],
-shop:[['ico','Эмодзи'],['n','Название'],['d','Описание','area'],['p','Цена, монет','num'],['s','Остаток, шт','num'],['alert','Показывать покупку на стриме','yn'],['instruction','Что делать стримеру (покажется в эфире)','area']]};
+shop:[['ico','Эмодзи'],['n','Название'],['d','Описание','area'],['p','Цена, монет','num'],['s','Остаток, шт','num'],['alert','Показывать покупку на стриме','yn'],['instruction','Что делать стримеру (покажется в эфире)','area']],
+contests:[['ico','Эмодзи'],['title','Название конкурса'],['descr','Описание / условия','area'],['prize','Приз (текст), например 1000 ₽'],['winners','Сколько победителей','num'],['coins','Монеты каждому победителю (автоматически, 0 — нет)','num'],['minutes','Закончить через (минут)','num'],['need_kick','Нужен подключённый Kick','yn'],['chat_id','Нужна подписка на канал/чат (@имя, необязательно)'],['notify','Разослать всем уведомление (только при создании)','yn']],
+codes:[['word','Слово (пусто — случайное)'],['coins','Монет за ввод','num'],['minutes','Действует (минут)','num']]};
 function esc(x){return String(x==null?'':x).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 function toast(m){var d=document.createElement('div');d.className='toast';d.textContent=m;document.body.appendChild(d);setTimeout(function(){d.remove()},2200)}
 function err(e){toast(e.message||'Ошибка')}
 function api(path,method,body){return fetch(path,{method:method||'GET',headers:{'Content-Type':'application/json','Authorization':'tma '+INIT},body:body?JSON.stringify(body):undefined}).then(function(r){return r.json().catch(function(){return {}}).then(function(j){if(!r.ok)throw new Error(typeof j.detail==='string'?j.detail:'Ошибка запроса');return j})})}
-function load(){return api('/api/bootstrap').then(function(r){D=r;render()}).catch(function(e){document.getElementById('app').innerHTML='<div class="card"><div class="t">Не удалось загрузить</div><div class="m">'+esc(e.message)+'</div><div class="m" style="margin-top:6px">Откройте приложение через Telegram-бота.</div></div>'})}
+function load(){return api('/api/bootstrap').then(function(r){D=r;initCD();render()}).catch(function(e){document.getElementById('app').innerHTML='<div class="card"><div class="t">Не удалось загрузить</div><div class="m">'+esc(e.message)+'</div><div class="m" style="margin-top:6px">Откройте приложение через Telegram-бота.</div></div>'})}
 function loadAdmin(){return api('/api/admin/data').then(function(r){A=r;render()}).catch(err)}
 function loadStats(){api('/api/admin/stats').then(function(r){ST=r;render()}).catch(err)}
 function loadUsers(){api('/api/admin/users?q='+encodeURIComponent(UQ)).then(function(r){US=r;render()}).catch(err)}
@@ -136,21 +140,31 @@ function doTask(id){var t=D.tasks.filter(function(x){return x.id==id})[0];if(!t|
 function buy(id){api('/api/shop/'+id+'/buy','POST').then(function(r){toast(r.message);load()}).catch(err)}
 function view(){var h='';CODES=[];
  if(tab==='projects'){CATS=['Все'].concat(D.projects.map(function(p){return p.cat}).filter(function(c,i,a){return a.indexOf(c)===i}));
-  h+='<button class="btn kb" style="margin-bottom:12px" onclick="openLink(D.kick_channel)">📺 Смотреть стрим на Kick ↗</button>';
+  h+=streamCard();
   h+='<div class="chips">'+CATS.map(function(c,i){return '<button class="chip'+(c===cat?' on':'')+'" onclick="setCat('+i+')">'+esc(c)+'</button>'}).join('')+'</div>';
   D.projects.filter(function(p){return cat==='Все'||p.cat===cat}).forEach(function(p){
    h+='<div class="card"><div class="row"><div class="row" style="justify-content:flex-start"><div class="ico">'+esc(p.ico)+'</div><div><div class="t">'+esc(p.name)+'</div><div class="m">'+esc(p.desc)+'</div></div></div><button class="btn g" onclick="toggle('+p.id+')">'+(open===p.id?'Скрыть':'Промокоды')+'</button></div>';
    if(open===p.id){p.promos.forEach(function(x){CODES.push(x.c);h+='<div class="promo"><div class="row"><span class="code">'+esc(x.c)+'</span><button class="btn" onclick="copyI('+(CODES.length-1)+')">Копировать</button></div><div style="margin-top:6px">'+esc(x.d)+'</div><div class="m">Действует: '+esc(x.e)+'</div></div>'});
     h+='<div class="promo"><button class="btn" style="width:100%" onclick="go('+p.id+')">Перейти к партнёру</button></div>'}
    h+='</div>'})}
- if(tab==='tasks'){D.tasks.forEach(function(t){var st=t.status,dis=st==='done'||st==='pending';
+ if(tab==='tasks')h+=tchips();
+ if(tab==='tasks'&&tsub==='tasks'){D.tasks.forEach(function(t){var st=t.status,dis=st==='done'||st==='pending';
   var lab=st==='done'?'Готово ✓':st==='pending'?'На проверке':t.kind==='kick'?(D.user.kick?'Забрать':'Подключить'):st==='started'?(t.kind==='manual'?'Я выполнил':'Проверить'):'Выполнить';
   h+='<div class="card row"><div class="row" style="justify-content:flex-start"><div class="ico">'+esc(t.ico)+'</div><div><div class="t">'+esc(t.t)+'</div><div class="m">'+esc(t.d)+'</div><div class="coin">+'+t.r+' 🪙</div></div></div><button class="btn" '+(dis?'disabled':'')+' onclick="doTask('+t.id+')">'+lab+'</button></div>'})}
  if(tab==='shop'){D.shop.forEach(function(i){
   h+='<div class="card row"><div class="row" style="justify-content:flex-start"><div class="ico">'+esc(i.ico)+'</div><div><div class="t">'+esc(i.n)+'</div><div class="m">'+esc(i.d)+'</div><div class="m">В наличии: '+i.s+'</div>'+(i.alert?'<div class="m">📺 Покупка появится в эфире</div>':'')+'<div class="coin">'+i.p+' 🪙</div></div></div><button class="btn" '+(i.s<1?'disabled':'')+' onclick="buy('+i.id+')">'+(i.s<1?'Нет':'Купить')+'</button></div>'})}
+ if(tab==='tasks'&&tsub==='contests'){
+  if(!D.contests.length)h+='<div class="card m">Пока нет конкурсов. Следите за стримом — конкурсы запускаются в эфире!</div>';
+  D.contests.forEach(function(c){var act=c.status==='active';
+   h+='<div class="card"><div class="row" style="justify-content:flex-start"><div class="ico">'+esc(c.ico)+'</div><div style="min-width:0"><div class="t">'+esc(c.title)+'</div><div class="m">'+esc(c.d)+'</div></div></div>';
+   h+='<div class="promo"><div class="row"><div><div class="coin">🏆 '+c.win+' × '+esc(c.prize)+(c.coins?' + '+c.coins+' 🪙':'')+'</div><div class="m">Участников: '+c.count+(c.need_kick?' · нужен Kick':'')+(c.need_sub?' · нужна подписка':'')+'</div></div>'+(act?'<div class="t" data-cd="'+c.id+'" style="font-size:18px">'+fmt(c.left)+'</div>':'')+'</div>';
+   if(act)h+='<button class="btn" style="width:100%;margin-top:10px" '+(c.joined?'disabled':'')+' onclick="joinC('+c.id+')">'+(c.joined?'Вы участвуете ✓':'Участвовать')+'</button>';
+   else h+=(c.won?'<div class="coin" style="margin-top:8px">🎉 Вы победили!</div>':'')+'<div class="m" style="margin-top:8px">Победители: <b>'+(c.winners.length?c.winners.map(esc).join(', '):'не определены')+'</b></div>';
+   h+='</div></div>'})}
+ if(tab==='friends')h+=friendsView();
  if(tab==='profile'){var l=D.user.ref_link;CODES.push(l);
-  h+='<div class="card"><div class="t">Ваша реферальная ссылка</div><div class="m">За друга, выполнившего первое задание: <span class="coin">+'+D.ref_reward+' 🪙</span></div><p class="link code" style="display:block">'+esc(l)+'</p><button class="btn" onclick="copyI(0)">Копировать</button><div class="m" style="margin-top:8px">Приглашено друзей: '+D.user.invited+'</div></div>';
   h+='<div class="card"><div class="t">Kick-аккаунт</div>'+(D.user.kick?'<div class="m" style="margin-top:6px">Подключён: <b>'+esc(D.user.kick)+'</b> ✅</div>':'<div class="m" style="margin-top:6px">Войдите через Kick, чтобы подтвердить аккаунт'+(D.require_kick?' — без этого покупки недоступны':'')+'.</div><div class="row" style="margin-top:10px;gap:8px"><button class="btn" onclick="setTab(\'kick\')">🟢 Привязать Kick</button><button class="btn g" onclick="load()">Обновить</button></div>')+'</div>';
+  h+=coopCard();
   h+='<h2>История операций</h2><div class="card">'+(D.history.length?D.history.map(function(x){return '<div class="tx"><span>'+esc(x.w)+'<br><span class="m">'+esc(x.d)+'</span></span><b class="'+(x.a>0?'pos':'neg')+'">'+(x.a>0?'+':'')+x.a+'</b></div>'}).join(''):'<div class="m">Пока пусто. Выполните задание!</div>')+'</div>'}
  return h}
 /* ---------- Kick linking screen ---------- */
@@ -181,10 +195,10 @@ function statsView(){if(!ST)return '<div class="card m">Загрузка…</div
 function usersView(){var h='<div class="row" style="gap:8px;margin-bottom:10px"><input id="uq" class="inp" style="margin:0" placeholder="Ник, имя или ID" value="'+esc(UQ)+'"><button class="btn" onclick="UQ=document.getElementById(\'uq\').value;loadUsers()">Найти</button></div>';
  if(!US)return h+'<div class="card m">Загрузка…</div>';
  h+='<div class="m" style="margin-bottom:8px">Всего: '+US.total+(US.total>US.users.length?' · показаны первые '+US.users.length+', уточните поиск':'')+'</div>';
- US.users.forEach(function(u){h+='<div class="card row" style="cursor:pointer" onclick="userDetail('+u.id+')"><div style="min-width:0"><div class="t">'+esc(u.name)+'</div><div class="m">'+(u.kick?'Kick: '+esc(u.kick)+' · ':'')+'покупок '+u.orders+' · переходов '+u.clicks+' · друзей '+u.invited+'</div></div><div class="coin">'+u.balance+' 🪙</div></div>'});
+ US.users.forEach(function(u){h+='<div class="card row" style="cursor:pointer" onclick="userDetail('+u.id+')"><div style="min-width:0"><div class="t">'+(u.banned?'🚫 ':'')+esc(u.name)+'</div><div class="m">'+(u.kick?'Kick: '+esc(u.kick)+' · ':'')+'покупок '+u.orders+' · переходов '+u.clicks+' · друзей '+u.invited+'</div></div><div class="coin">'+u.balance+' 🪙</div></div>'});
  return h}
 function userDetail(id){api('/api/admin/users/'+id).then(function(r){var u=r.user;
- var h='<div class="t">'+esc(u.name)+'</div><div class="m">ID '+u.id+(u.kick?' · Kick: '+esc(u.kick):'')+' · с '+esc(u.created)+'</div><div class="coin" style="margin:6px 0">'+u.balance+' 🪙</div>';
+ var h='<div class="t">'+esc(u.name)+'</div><div class="m">ID '+u.id+(u.kick?' · Kick: '+esc(u.kick):'')+' · с '+esc(u.created)+'</div><div class="coin" style="margin:6px 0">'+u.balance+' 🪙</div><button class="btn g" onclick="banU('+u.id+','+(!u.banned)+')">'+(u.banned?'✅ Разблокировать':'🚫 Заблокировать')+'</button>';
  h+='<label class="m">Изменить баланс (±монет)</label><div class="row" style="gap:6px"><input id="ba" type="number" class="inp" style="margin:0" placeholder="100 или -50"><button class="btn" onclick="adjBal('+u.id+')">OK</button></div><input id="br" class="inp" style="margin-top:8px" placeholder="Причина (необязательно)">';
  h+='<h2>Покупки</h2>'+(r.orders.length?r.orders.map(function(o){return '<div class="tx"><span>#'+o.id+' '+esc(o.item)+'<br><span class="m">'+esc(o.date)+' · '+({new:'новый',done:'выдан',canceled:'отменён'}[o.status])+'</span></span><b class="neg">−'+o.price+'</b></div>'}).join(''):'<div class="m">Нет</div>');
  h+='<h2>Переходы по ссылкам</h2>'+(r.clicks.length?r.clicks.map(function(c){return '<div class="tx"><span>'+esc(c.name)+'<br><span class="m">последний: '+esc(c.last)+'</span></span><b>'+c.count+'</b></div>'}).join(''):'<div class="m">Нет</div>');
@@ -193,20 +207,59 @@ function userDetail(id){api('/api/admin/users/'+id).then(function(r){var u=r.use
 function adjBal(id){var a=+document.getElementById('ba').value;if(!a){toast('Введите сумму');return}api('/api/admin/users/'+id+'/balance','POST',{amount:a,reason:document.getElementById('br').value||'Корректировка админом'}).then(function(){toast('Баланс обновлён');loadUsers();userDetail(id)}).catch(err)}
 function adminView(){
  if(!D.admin)return '<div class="card">Нет доступа</div>';
- var secs=[['stats','Статистика'],['users','Пользователи'],['projects','Проекты'],['tasks','Задания'],['shop','Магазин'],['claims','Заявки'],['orders','Заказы'],['set','Настройки']];
+ var secs=[['stats','Статистика'],['users','Пользователи'],['projects','Проекты'],['tasks','Задания'],['shop','Магазин'],['claims','Заявки'],['orders','Заказы'],['contests','Конкурсы'],['codes','Кодовые слова'],['set','Настройки']];
  var h='<div class="chips">'+secs.map(function(x){return '<button class="chip'+(x[0]===at?' on':'')+'" onclick="admSet(\''+x[0]+'\')">'+x[1]+'</button>'}).join('')+'</div>';
  if(!A)return h+'<div class="card m">Загрузка…</div>';
  if(at==='stats')return h+statsView();
  if(at==='users')return h+usersView();
- if(at==='set')return h+'<div class="card"><div class="t">Награда за приглашённого друга</div><div class="row" style="margin-top:8px"><input id="refv" type="number" class="inp" style="margin:0" value="'+A.ref_reward+'"><button class="btn" onclick="saveRef()">Сохранить</button></div></div><div class="card"><div class="t">📺 Оверлей для стрима</div><div class="m">В OBS добавьте «Источник → Браузер» с этой ссылкой (ширина 1920, высота 1080). Покупки товаров с пометкой «в эфире» появятся на стриме вместе с подсказкой, что делать.</div><p class="link code" style="display:block;margin-top:8px">'+esc(A.overlay_url)+'</p><div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn" onclick="copyOv()">Копировать</button><button class="btn g" onclick="testOv()">Тест</button><button class="btn g" onclick="regenOv()">Новый ключ</button></div></div><div class="card"><div class="t">Вход через Kick</div><div class="m">Требовать подключённый Kick для покупок в магазине.</div><button class="btn g" style="margin-top:8px" onclick="toggleKick()">'+(A.require_kick?'Выключить':'Включить')+'</button></div><div class="card"><div class="t">Админы</div><div class="m">Команды бота: /addadmin ID, /deladmin ID, /broadcast текст, /unlinkkick ID, /id — показать свой ID.</div></div>';
+ if(at==='set')return h+settingsView();
  if(at==='claims')return h+(A.claims.length?A.claims.map(function(c){return '<div class="card row"><div style="min-width:0"><div class="t">'+esc(c.user)+'</div><div class="m">'+esc(c.title)+'</div></div><div class="row" style="gap:6px"><button class="btn g" onclick="act(\'/api/admin/claims/'+c.id+'/approve\')">✔</button><button class="btn g" onclick="act(\'/api/admin/claims/'+c.id+'/reject\')">✖</button></div></div>'}).join(''):'<div class="card m">Заявок нет</div>');
  if(at==='orders')return h+(A.orders.length?A.orders.map(function(o){return '<div class="card row"><div style="min-width:0"><div class="t">#'+o.id+' '+esc(o.item)+'</div><div class="m">'+esc(o.user)+(o.kick?' (Kick: '+esc(o.kick)+')':'')+' · '+o.price+' 🪙 · '+({new:'новый',done:'выдан',canceled:'отменён'}[o.status])+'</div></div>'+(o.status==='new'?'<div class="row" style="gap:6px"><button class="btn g" onclick="act(\'/api/admin/orders/'+o.id+'/status\',{status:\'done\'})">✔</button><button class="btn g" onclick="act(\'/api/admin/orders/'+o.id+'/status\',{status:\'canceled\'})">✖</button></div>':'')+'</div>'}).join(''):'<div class="card m">Заказов нет</div>');
  h+='<button class="btn" style="width:100%;margin-bottom:12px" onclick="edit(-1)">＋ Добавить</button>';
  A[at].forEach(function(x,i){
-  var t=at==='projects'?x.name:at==='tasks'?x.t:x.n;
-  var m=at==='projects'?x.cat+' · промокодов: '+x.promos.length:at==='tasks'?'+'+x.r+' 🪙 · '+x.kind:x.p+' 🪙 · остаток '+x.s+(x.alert?' · 📺 в эфире':'');
-  h+='<div class="card row"><div class="row" style="justify-content:flex-start;min-width:0"><div class="ico">'+esc(x.ico)+'</div><div style="min-width:0"><div class="t">'+esc(t)+'</div><div class="m">'+esc(m)+'</div></div></div><div class="row" style="gap:6px"><button class="btn g" onclick="edit('+i+')">✏️</button><button class="btn g" onclick="del('+i+')">'+(dl===i?'✔':'🗑')+'</button></div></div>'});
+  var t=at==='projects'?x.name:at==='tasks'?x.t:at==='contests'?x.title:at==='codes'?x.word:x.n;
+  var m=at==='projects'?x.cat+' · промокодов: '+x.promos.length:at==='tasks'?'+'+x.r+' 🪙 · '+x.kind:at==='codes'?'+'+x.coins+' 🪙 · '+(x.left>0?'осталось '+fmt(x.left):'истёк')+' · ввели '+x.claims:at==='contests'?(x.status==='active'?'идёт, осталось '+fmt(x.left):'завершён')+' · участников '+x.count+' · '+x.winners+' × '+x.prize:x.p+' 🪙 · остаток '+x.s+(x.alert?' · 📺 в эфире':'');
+  h+='<div class="card row"><div class="row" style="justify-content:flex-start;min-width:0"><div class="ico">'+esc(x.ico)+'</div><div style="min-width:0"><div class="t">'+esc(t)+'</div><div class="m">'+esc(m)+'</div></div></div><div class="row" style="gap:6px">'+(at==='contests'&&x.status==='active'?'<button class="btn g" onclick="drawC('+x.id+')">'+(dc===x.id?'✔🎲':'🎲')+'</button>':'')+'<button class="btn g" onclick="edit('+i+')">✏️</button><button class="btn g" onclick="del('+i+')">'+(dl===i?'✔':'🗑')+'</button></div></div>'});
  return h}
+function fmt(s){s=Math.max(0,s|0);var h=Math.floor(s/3600),m=Math.floor(s%3600/60),c=s%60,p=function(n){return n<10?'0'+n:''+n};return (h?h+':':'')+p(m)+':'+p(c)}
+var confirmSeason=false;
+function streamCard(){var L=D.live||{},h='<div class="card" style="border-color:'+(L.on?'#ff4d6d':'var(--bd)')+'">';
+ h+='<div class="row"><div style="min-width:0"><div class="t">'+(L.on?'<span class="live"></span> В ЭФИРЕ':'⚫ Стрим не идёт')+'</div>'+(L.on&&L.title?'<div class="m">'+esc(L.title)+'</div>':'')+(L.on&&L.viewers!=null?'<div class="m">Зрителей: '+L.viewers+'</div>':'')+'</div><button class="btn kb" style="width:auto;padding:10px 14px" onclick="openLink(D.kick_channel)">'+(L.on?'Смотреть':'Kick')+' ↗</button></div>';
+ if(D.code)h+='<div class="promo"><div class="m">🎟 За просмотр: введите кодовое слово с экрана стрима и получите <span class="coin">+'+D.code.coins+' 🪙</span></div><div class="row" style="gap:8px;margin-top:8px"><input id="codew" class="inp" style="margin:0" placeholder="Кодовое слово"><button class="btn" onclick="claimCode()">Забрать</button></div></div>';
+ return h+'</div>'}
+function claimCode(){var w=(document.getElementById('codew')||{}).value||'';if(!w.trim()){toast('Введите слово');return}api('/api/code/claim','POST',{word:w}).then(function(r){toast(r.message);load()}).catch(err)}
+function tchips(){var n=D.contests.filter(function(c){return c.status==='active'}).length;return '<div class="chips"><button class="chip'+(tsub==='tasks'?' on':'')+'" onclick="setTsub(\'tasks\')">Задания</button><button class="chip'+(tsub==='contests'?' on':'')+'" onclick="setTsub(\'contests\')">Конкурсы'+(n?' ('+n+')':'')+'</button></div>'}
+function setTsub(x){tsub=x;render()}
+function coopCard(){return D.coop?'<div class="card row"><div><div class="t">🤝 Сотрудничество</div><div class="m">Реклама, партнёрки, коллаборации — пишите в личку.</div></div><button class="btn" onclick="openLink(D.coop)">Написать</button></div>':''}
+function prizeLines(t){var m=['🥇','🥈','🥉'];return String(t||'').split('\n').filter(Boolean).map(function(l,i){return '<div class="t">'+(m[i]||'🎁')+' '+esc(l)+'</div>'}).join('')}
+function shareRef(){var l='https://t.me/share/url?url='+encodeURIComponent(D.user.ref_link)+'&text='+encodeURIComponent('Заходи в «Фартовый фарм» — промокоды, задания и призы!');openLink(l)}
+function pollLive(){if(document.hidden||document.getElementById('modal')||tab==='kick'||tab==='admin')return;var a=document.activeElement;if(a&&a.id==='codew')return;api('/api/live').then(function(r){var ch=JSON.stringify(r.live)!==JSON.stringify(D.live)||JSON.stringify(r.code)!==JSON.stringify(D.code);D.live=r.live;D.code=r.code;if(ch&&tab==='projects')render()}).catch(function(){})}
+function friendsView(){var l=D.user.ref_link,T=D.top||{list:[],me:{}},h='';CODES.push(l);
+ if(!D.captcha_ok)h+='<div class="card"><div class="t">🤖 Подтвердите, что вы человек</div><div class="m">Откройте бота и нажмите /start — ответьте на простой вопрос. Пока проверка не пройдена, приглашённые друзья не засчитываются.</div></div>';
+ h+='<div class="card" style="border-color:#ffcf5a"><div class="t" style="font-size:18px">🏆 Приглашай и получай!</div><div style="margin-top:8px">'+prizeLines(T.prizes)+'</div><div class="m" style="margin-top:8px">Сезон с '+esc(T.since)+'. Друг засчитывается, когда прошёл капчу и выполнил первое задание'+(D.ref_need_kick?' и подключил Kick':'')+'.</div></div>';
+ h+='<div class="card"><div class="t">Ваша реферальная ссылка</div><div class="m">За каждого засчитанного друга: <span class="coin">+'+D.ref_reward+' 🪙</span></div><p class="link code" style="display:block">'+esc(l)+'</p><div class="row" style="gap:8px"><button class="btn" onclick="copyI(0)">Копировать</button><button class="btn g" onclick="shareRef()">Поделиться</button></div><div class="m" style="margin-top:8px">Приглашено: '+D.user.invited+' · засчитано в сезоне: '+(T.me.count||0)+(T.me.rank?' · ваше место: '+T.me.rank:'')+'</div></div>';
+ h+='<h2>Топ приглашений</h2><div class="card">'+(T.list.length?T.list.map(function(x,i){return '<div class="tx"><span>'+(['🥇','🥈','🥉'][i]||(i+1)+'.')+' '+esc(x.name)+(x.me?' (вы)':'')+'</span><b>'+x.count+'</b></div>'}).join(''):'<div class="m">Пока никого. Станьте первым!</div>')+'</div>';
+ return h+coopCard()}
+function settingsView(){var S=A.settings;
+ function num(k,l){return '<label class="m">'+l+'</label><input id="s_'+k+'" type="number" class="inp" value="'+esc(S[k])+'">'}
+ function yn(k,l){return '<label class="m">'+l+'</label><select id="s_'+k+'" class="inp"><option value="1"'+(S[k]==='1'?' selected':'')+'>Да</option><option value="0"'+(S[k]!=='1'?' selected':'')+'>Нет</option></select>'}
+ function txt(k,l,a){return '<label class="m">'+l+'</label>'+(a?'<textarea id="s_'+k+'" class="inp" rows="4">'+esc(S[k])+'</textarea>':'<input id="s_'+k+'" class="inp" value="'+esc(S[k])+'">')}
+ var h='<div class="card"><div class="t">Рефералка и защита от накрутки</div>'+num('ref_reward','Монет за приглашённого друга')+num('ref_daily_cap','Макс. засчитанных друзей в сутки на человека (0 — без лимита)')+yn('ref_need_kick','Друг должен подключить Kick, чтобы засчитался')+'</div>';
+ h+='<div class="card"><div class="t">Топ приглашений</div>'+txt('lb_prizes','Призы (по строке на место)',true)+'<button class="btn g" style="margin-top:8px" onclick="newSeason()">Завершить сезон и начать новый</button></div>';
+ h+='<div class="card"><div class="t">Стрим и монеты за просмотр</div><label class="m">Статус эфира</label><select id="s_live_mode" class="inp">'+[['auto','Авто (по Kick)'],['on','Всегда «в эфире»'],['off','Всегда «не в эфире»']].map(function(o){return '<option value="'+o[0]+'"'+(S.live_mode===o[0]?' selected':'')+'>'+o[1]+'</option>'}).join('')+'</select>'+yn('watch_need_kick','Для монет за кодовое слово нужен Kick')+'</div>';
+ h+='<div class="card"><div class="t">Прочее</div>'+yn('require_kick','Для покупок нужен подключённый Kick')+txt('coop_link','Ссылка для сотрудничества (например, https://t.me/username)')+'</div>';
+ h+='<button class="btn" style="width:100%;margin-bottom:12px" onclick="saveSet()">Сохранить настройки</button>';
+ h+='<div class="card"><div class="t">📺 Оверлей для стрима</div><div class="m">В OBS добавьте «Источник → Браузер» с этой ссылкой (ширина 1920, высота 1080). Покупки «в эфире», конкурсы и кодовые слова появятся на стриме.</div><p class="link code" style="display:block;margin-top:8px">'+esc(A.overlay_url)+'</p><div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn" onclick="copyOv()">Копировать</button><button class="btn g" onclick="testOv()">Тест</button><button class="btn g" onclick="regenOv()">Новый ключ</button></div></div>';
+ h+='<div class="card"><div class="t">Админы</div><div class="m">Команды бота: /addadmin ID, /deladmin ID, /broadcast текст, /unlinkkick ID, /id — показать свой ID.</div></div>';
+ return h}
+function saveSet(){var keys=['ref_reward','ref_daily_cap','ref_need_kick','lb_prizes','live_mode','watch_need_kick','require_kick','coop_link'],v={};keys.forEach(function(k){v[k]=document.getElementById('s_'+k).value});api('/api/admin/settings','POST',{values:v}).then(function(){toast('Сохранено');loadAdmin();load()}).catch(err)}
+function newSeason(){if(!confirmSeason){confirmSeason=true;toast('Нажмите ещё раз — сезон завершится, победители получат сообщения');setTimeout(function(){confirmSeason=false},5000);return}confirmSeason=false;api('/api/admin/season/new','POST').then(function(){toast('Сезон завершён');loadAdmin();load()}).catch(err)}
+function banU(id,b){api('/api/admin/users/'+id+'/ban','POST',{banned:b}).then(function(){toast(b?'Заблокирован':'Разблокирован');closeM();loadUsers();userDetail(id)}).catch(err)}
+var dc=-1,CD={},DONE={};
+function initCD(){CD={};(D.contests||[]).forEach(function(c){if(c.status==='active')CD[c.id]=Date.now()+c.left*1000})}
+function tickCD(){var els=document.querySelectorAll('[data-cd]');for(var i=0;i<els.length;i++){var id=els[i].getAttribute('data-cd'),left=Math.max(0,Math.round((CD[id]-Date.now())/1000));els[i].textContent=left>0?fmt(left):'подводим итоги…';if(left===0&&!DONE[id]){DONE[id]=1;setTimeout(load,4000)}}}
+function joinC(id){var c=D.contests.filter(function(x){return x.id==id})[0];if(c&&c.need_kick&&!D.user.kick){toast('Для участия подключите Kick');setTab('kick');return}api('/api/contests/'+id+'/join','POST').then(function(r){toast(r.message);load()}).catch(err)}
+function drawC(id){if(dc===id){api('/api/admin/contests/'+id+'/draw','POST').then(function(r){dc=-1;toast(r.winners.length?'Победители: '+r.winners.join(', '):'Участников не было');loadAdmin();load()}).catch(err)}else{dc=id;render();toast('Нажмите ✔🎲 ещё раз — выберем победителей')}}
 function admSet(x){at=x;dl=-1;render();if(x==='stats')loadStats();if(x==='users')loadUsers()}
 function act(path,body){api(path,'POST',body).then(function(){toast('Готово');loadAdmin();load()}).catch(err)}
 function saveRef(){api('/api/admin/settings','POST',{ref_reward:+document.getElementById('refv').value||0,require_kick:!!A.require_kick}).then(function(){toast('Сохранено');loadAdmin();load()}).catch(err)}
@@ -235,11 +288,13 @@ function del(i){if(dl===i){api('/api/admin/'+at+'/'+A[at][i].id,'DELETE').then(f
 function render(){
  document.getElementById('bal').textContent=D.user.balance;
  document.getElementById('app').innerHTML=(tab==='admin'?adminView():tab==='kick'?kickView():view())+DISC;
- var T=[['projects','🏷️','Проекты'],['tasks','✅','Задания'],['shop','🛍️','Магазин'],['profile','👤','Профиль']];
+ var T=[['projects','🏷️','Проекты'],['tasks','✅','Задания'],['shop','🛍️','Магазин'],['friends','🏆','Друзья'],['profile','👤','Профиль']];
  if(D.admin)T.push(['admin','⚙️','Админ']);
  document.getElementById('nav').innerHTML=T.map(function(x){return '<button class="'+(x[0]===tab?'on':'')+'" onclick="setTab(\''+x[0]+'\')"><span>'+x[1]+'</span>'+x[2]+'</button>'}).join('')}
 document.getElementById('app').innerHTML='<div class="card m">Загрузка…</div>';
 load();
+setInterval(tickCD,1000);
+setInterval(pollLive,45000);
 document.addEventListener('visibilitychange',function(){if(!document.hidden)load()});
 </script>
 </body>

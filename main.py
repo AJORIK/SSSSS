@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import os
+import random
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -14,17 +15,17 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode
 
 import httpx
-from aiogram import Bot, Dispatcher
+from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
+from aiogram.types import (BotCommand, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonWebApp, Message, WebAppInfo)
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import delete, func, inspect, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
-from db import (Base, Click, KickAuth, Order, Project, Promo, Session, Setting, ShopItem, Task, Tx, User, UserTask, engine)
+from db import (Base, Click, CodeClaim, StreamCode, Contest, ContestEntry, KickAuth, Order, Project, Promo, Session, Setting, ShopItem, Task, Tx, User, UserTask, engine)
 from seed import seed
 
 log = logging.getLogger("app")
@@ -40,6 +41,11 @@ KICK_SECRET = os.getenv("KICK_CLIENT_SECRET", "")
 KICK_REDIRECT = os.getenv("KICK_REDIRECT_URI") or (f"{WEBAPP_URL}/auth/kick/callback" if WEBAPP_URL else "")
 KICK_CHANNEL = os.getenv("KICK_CHANNEL_URL", "https://kick.com/fartbarber")
 KICK_UA = os.getenv("KICK_USER_AGENT") or "Mozilla/5.0 (compatible; FartovyFarmBot/1.0)"
+KICK_SLUG = KICK_CHANNEL.rstrip("/").split("/")[-1]
+COOP_LINK = os.getenv("COOP_LINK", "https://t.me/luckybarber")
+DEFAULTS = {"ref_reward": "50", "ref_daily_cap": "20", "ref_need_kick": "0", "require_kick": "0",
+            "lb_prizes": "1 место — 300$\n2 место — 150$\n3 место — 50$", "coop_link": COOP_LINK,
+            "watch_need_kick": "0", "live_mode": "auto"}
 
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
@@ -71,7 +77,7 @@ async def set_setting(s, key, value):
 async def touch_user(s, tid, username, first_name) -> User:
     u = await s.get(User, tid)
     if not u:
-        u = User(id=tid, balance=0, ref_paid=False, is_admin=False)
+        u = User(id=tid, balance=0, ref_paid=False, is_admin=False, captcha_ok=True, banned=False)
         s.add(u)
     u.username, u.first_name = username, first_name
     if username and username.lower() in ADMIN_NAMES:
@@ -107,13 +113,38 @@ async def finish_task(s, user: User, task: Task, ut: UserTask):
     notes = []
     ut.status = "done"
     await pay(s, user.id, task.reward, f"Задание: {task.title}")
-    if user.referrer_id and not user.ref_paid:
-        user.ref_paid = True
-        reward = int(await get_setting(s, "ref_reward", "50"))
-        if reward > 0 and await s.get(User, user.referrer_id):
-            await pay(s, user.referrer_id, reward, f"Приглашён друг: {display(user)}")
-            notes.append((user.referrer_id, f"🎉 Ваш друг {display(user)} выполнил первое задание. Вам +{reward} монет!"))
+    notes += await try_pay_ref(s, user)
     return notes
+
+
+async def cfg(s, key):
+    return await get_setting(s, key, DEFAULTS[key])
+
+
+async def try_pay_ref(s, user: User):
+    """Платит рефереру, когда друг прошёл капчу, выполнил первое задание (и подключил Kick, если включено)."""
+    if not user.referrer_id or user.ref_paid or not user.captcha_ok or user.banned:
+        return []
+    done = (await s.execute(select(func.count()).select_from(UserTask).where(UserTask.user_id == user.id, UserTask.status == "done"))).scalar()
+    if not done:
+        return []
+    if await cfg(s, "ref_need_kick") == "1" and not user.kick_id:
+        return []
+    ref = await s.get(User, user.referrer_id)
+    if not ref or ref.banned or ref.referrer_id == user.id:
+        return []
+    cap = int(await cfg(s, "ref_daily_cap") or 0)
+    if cap > 0:
+        paid_today = (await s.execute(select(func.count()).select_from(User).where(
+            User.referrer_id == ref.id, User.ref_paid.is_(True), User.ref_paid_at >= datetime.utcnow() - timedelta(days=1)))).scalar()
+        if paid_today >= cap:
+            return []
+    reward = int(await cfg(s, "ref_reward"))
+    user.ref_paid, user.ref_paid_at = True, datetime.utcnow()
+    if reward > 0:
+        await pay(s, ref.id, reward, f"Приглашён друг: {display(user)}")
+        return [(ref.id, f"🎉 Ваш друг {display(user)} прошёл проверку и выполнил задание. Вам +{reward} монет!")]
+    return []
 
 
 async def is_member(chat_id: str, uid: int) -> bool:
@@ -150,7 +181,10 @@ async def current_user(authorization: str = Header(""), s: AsyncSession = Depend
     if not authorization.startswith("tma "):
         raise HTTPException(401, "Откройте приложение через Telegram")
     d = verify_init_data(authorization[4:])
-    return await touch_user(s, d["id"], d.get("username"), d.get("first_name"))
+    user = await touch_user(s, d["id"], d.get("username"), d.get("first_name"))
+    if user.banned:
+        raise HTTPException(403, "Аккаунт заблокирован")
+    return user
 
 
 async def admin_user(user: User = Depends(current_user)) -> User:
@@ -167,6 +201,12 @@ async def migrate(conn):
         await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_users_kick_id ON users (kick_id)"))
     if "kick_name" not in cols:
         await conn.execute(text("ALTER TABLE users ADD COLUMN kick_name VARCHAR(100)"))
+    if "captcha_ok" not in cols:
+        await conn.execute(text("ALTER TABLE users ADD COLUMN captcha_ok BOOLEAN DEFAULT TRUE"))
+    if "banned" not in cols:
+        await conn.execute(text("ALTER TABLE users ADD COLUMN banned BOOLEAN DEFAULT FALSE"))
+    if "ref_paid_at" not in cols:
+        await conn.execute(text("ALTER TABLE users ADD COLUMN ref_paid_at TIMESTAMP"))
     scols = {c["name"] for c in await conn.run_sync(lambda c: inspect(c).get_columns("shop_items"))}
     if "alert" not in scols:
         await conn.execute(text("ALTER TABLE shop_items ADD COLUMN alert BOOLEAN DEFAULT FALSE"))
@@ -253,12 +293,18 @@ async def lifespan(app: FastAPI):
     try:
         await bot.set_my_commands([BotCommand(command="start", description="Открыть приложение"),
                                    BotCommand(command="stream", description="Смотреть стрим на Kick"),
-                                   BotCommand(command="kick", description="Привязать аккаунт Kick")])
+                                   BotCommand(command="kick", description="Привязать аккаунт Kick"),
+                                   BotCommand(command="code", description="Ввести кодовое слово со стрима"),
+                                   BotCommand(command="coop", description="Сотрудничество")])
     except Exception as e:
         log.warning("set_my_commands: %s", e)
     poll = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
+    worker = asyncio.create_task(contest_worker())
+    livew = asyncio.create_task(live_worker())
     yield
     poll.cancel()
+    worker.cancel()
+    livew.cancel()
     await bot.session.close()
 
 
@@ -293,6 +339,13 @@ async def bootstrap(user: User = Depends(current_user), s: AsyncSession = Depend
         "tasks": [j_task(t, uts.get(t.id)) for t in tasks],
         "shop": [j_shop(i) for i in shop],
         "history": [{"a": h.amount, "w": h.reason, "d": h.created.strftime("%d.%m.%Y")} for h in hist],
+        "contests": await contests_for(s, user),
+        "captcha_ok": bool(user.captcha_ok),
+        "live": await live_state(s),
+        "code": await code_for(s, user),
+        "top": await leaderboard(s, user.id),
+        "coop": (await cfg(s, "coop_link")).strip(),
+        "ref_need_kick": await cfg(s, "ref_need_kick") == "1",
     }
 
 
@@ -419,7 +472,7 @@ async def overlay_events(key: str = ""):
     async def gen():
         try:
             yield "retry: 3000\n\n"
-            yield f"data: {json.dumps({'type': 'queue', 'orders': await pending_orders()}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'queue', 'orders': await pending_orders(), 'contests': await overlay_contests(), 'codes': await overlay_codes()}, ensure_ascii=False)}\n\n"
             while True:
                 try:
                     ev = await asyncio.wait_for(q.get(), 20)
@@ -430,6 +483,150 @@ async def overlay_events(key: str = ""):
             OVERLAY_CLIENTS.discard(q)
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+# ---------- contests ----------
+def left_sec(c) -> int:
+    return max(0, int((c.ends_at - datetime.utcnow()).total_seconds()))
+
+
+def pname(u: User) -> str:
+    return u.kick_name or display(u)
+
+
+async def _counts(s, ids):
+    if not ids:
+        return {}
+    return dict((await s.execute(select(ContestEntry.contest_id, func.count())
+                                 .where(ContestEntry.contest_id.in_(ids)).group_by(ContestEntry.contest_id))).all())
+
+
+async def contests_for(s, user: User):
+    cs = (await s.execute(select(Contest).order_by(Contest.status.asc(), Contest.id.desc()).limit(15))).scalars().all()
+    ids = [c.id for c in cs]
+    if not ids:
+        return []
+    counts = await _counts(s, ids)
+    joined = set((await s.execute(select(ContestEntry.contest_id).where(ContestEntry.user_id == user.id, ContestEntry.contest_id.in_(ids)))).scalars())
+    wins = (await s.execute(select(ContestEntry.contest_id, User).join(User, User.id == ContestEntry.user_id)
+                            .where(ContestEntry.won.is_(True), ContestEntry.contest_id.in_(ids)))).all()
+    names, mine = {}, set()
+    for cid, u in wins:
+        names.setdefault(cid, []).append(pname(u))
+        if u.id == user.id:
+            mine.add(cid)
+    return [{"id": c.id, "ico": c.ico, "title": c.title, "d": c.descr, "prize": c.prize, "coins": c.coins, "win": c.winners,
+             "status": c.status, "left": left_sec(c) if c.status == "active" else 0, "count": counts.get(c.id, 0),
+             "joined": c.id in joined, "won": c.id in mine, "winners": names.get(c.id, []),
+             "need_kick": c.need_kick, "need_sub": bool(c.chat_id)} for c in cs]
+
+
+async def admin_contests(s):
+    cs = (await s.execute(select(Contest).order_by(Contest.id.desc()).limit(30))).scalars().all()
+    counts = await _counts(s, [c.id for c in cs])
+    return [{"id": c.id, "ico": c.ico, "title": c.title, "descr": c.descr, "prize": c.prize, "coins": c.coins, "winners": c.winners,
+             "status": c.status, "left": left_sec(c) if c.status == "active" else 0, "count": counts.get(c.id, 0),
+             "need_kick": c.need_kick, "chat_id": c.chat_id} for c in cs]
+
+
+def overlay_contest_json(c, n):
+    return {"id": c.id, "title": c.title, "prize": c.prize, "coins": c.coins, "win": c.winners, "left": left_sec(c), "count": n}
+
+
+async def overlay_contests():
+    async with Session() as s:
+        cs = (await s.execute(select(Contest).where(Contest.status == "active", Contest.ends_at > datetime.utcnow()))).scalars().all()
+        counts = await _counts(s, [c.id for c in cs])
+    return [overlay_contest_json(c, counts.get(c.id, 0)) for c in cs]
+
+
+async def draw_contest(cid: int):
+    """Завершает конкурс и случайно выбирает победителей. Возвращает имена победителей или None."""
+    async with Session() as s:
+        c = await s.get(Contest, cid, with_for_update=True)
+        if not c or c.status != "active":
+            return None
+        entries = (await s.execute(select(ContestEntry).where(ContestEntry.contest_id == cid))).scalars().all()
+        picked = random.SystemRandom().sample(entries, min(c.winners, len(entries))) if entries else []
+        users = []
+        for e in picked:
+            e.won = True
+            u = await s.get(User, e.user_id)
+            users.append(u)
+            if c.coins > 0:
+                await pay(s, u.id, c.coins, f"Конкурс: {c.title}")
+        c.status = "ended"
+        await s.commit()
+        admins, title, prize, coins, total = await admin_ids(s), c.title, c.prize, c.coins, len(entries)
+    names = [pname(u) for u in users]
+    for u in users:
+        await notify(u.id, f"🎉 Вы победили в конкурсе «{title}»! Приз: {prize}" + (f" + {coins} монет (уже на балансе)" if coins else "") + ". Администратор свяжется с вами в Telegram.")
+    if users:
+        lines = "\n".join(f"• {pname(u)} — id {u.id}" + (f", @{u.username}" if u.username else "") for u in users)
+        report = f"🏁 Конкурс «{title}» завершён. Участников: {total}.\nПобедители ({prize} каждому" + (f", + {coins} монет начислены" if coins else "") + f"):\n{lines}\n\nСвяжитесь с победителями и выдайте призы."
+    else:
+        report = f"🏁 Конкурс «{title}» завершён, но участников не было."
+    for a in admins:
+        await notify(a, report)
+    overlay_push({"type": "contest_off", "id": cid})
+    overlay_push({"type": "winners", "title": title, "prize": prize, "coins": coins, "names": names})
+    return names
+
+
+async def contest_worker():
+    """Раз в 15 секунд завершает конкурсы, у которых вышло время."""
+    while True:
+        try:
+            async with Session() as s:
+                ids = (await s.execute(select(Contest.id).where(Contest.status == "active", Contest.ends_at <= datetime.utcnow()))).scalars().all()
+            for i in ids:
+                await draw_contest(i)
+        except Exception as e:
+            log.warning("contest_worker: %s", e)
+        await asyncio.sleep(15)
+
+
+async def broadcast_contest(cid: int):
+    async with Session() as s:
+        c = await s.get(Contest, cid)
+        ids = (await s.execute(select(User.id))).scalars().all()
+    if not c:
+        return
+    rows = []
+    if WEBAPP_URL:
+        rows.append([InlineKeyboardButton(text="🎁 Участвовать", web_app=WebAppInfo(url=WEBAPP_URL))])
+    rows.append([InlineKeyboardButton(text="📺 Смотреть стрим на Kick", url=KICK_CHANNEL)])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    text_ = (f"🎁 Конкурс: {c.title}\n🏆 Призы: {c.winners} × {c.prize}" + (f" + {c.coins} монет" if c.coins else "")
+             + f"\n⏳ Итоги через {max(1, left_sec(c) // 60)} мин.\nУчаствуйте в приложении — вкладка «Конкурсы».")
+    for i in ids:
+        try:
+            await bot.send_message(i, text_, reply_markup=kb)
+        except Exception:
+            pass
+        await asyncio.sleep(0.06)
+
+
+@app.post("/api/contests/{cid}/join")
+async def contest_join(cid: int, user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    c = await s.get(Contest, cid)
+    if not c or c.status != "active" or c.ends_at <= datetime.utcnow():
+        raise HTTPException(400, "Конкурс уже завершён")
+    if c.need_kick and not user.kick_id:
+        raise HTTPException(400, "Для участия подключите Kick в профиле")
+    if c.chat_id and not await is_member(c.chat_id, user.id):
+        raise HTTPException(400, "Подпишитесь на канал/чат конкурса и нажмите ещё раз")
+    if (await s.execute(select(ContestEntry.id).where(ContestEntry.contest_id == cid, ContestEntry.user_id == user.id))).first():
+        raise HTTPException(400, "Вы уже участвуете")
+    s.add(ContestEntry(contest_id=cid, user_id=user.id))
+    try:
+        await s.commit()
+    except Exception:
+        await s.rollback()
+        raise HTTPException(400, "Вы уже участвуете")
+    count = (await _counts(s, [cid])).get(cid, 0)
+    overlay_push({"type": "contest_count", "id": cid, "count": count})
+    return {"message": "Вы участвуете! Удачи 🍀", "count": count}
 
 
 # ---------- Kick login ----------
@@ -477,6 +674,10 @@ async def kick_callback(code: str = "", state: str = "", error: str = "", s: Asy
     except Exception:
         await s.rollback()
         return result_page("Не удалось привязать", "Этот Kick уже используется.", False)
+    notes = await try_pay_ref(s, user)
+    await s.commit()
+    for n in notes:
+        await notify(*n)
     await notify(user.id, f"✅ Kick подключён: {kname}")
     return result_page("Kick подключён", f"Аккаунт {kname} привязан. Вернитесь в Telegram.")
 
@@ -512,8 +713,7 @@ class ShopIn(BaseModel):
 
 
 class SettingsIn(BaseModel):
-    ref_reward: int
-    require_kick: bool = False
+    values: dict
 
 
 class StatusIn(BaseModel):
@@ -557,6 +757,9 @@ async def admin_data(_: User = Depends(admin_user), s: AsyncSession = Depends(ge
         "overlay_url": f"{WEBAPP_URL}/overlay?key={await get_setting(s, 'overlay_key', '')}",
         "require_kick": await get_setting(s, "require_kick", "0") == "1",
         "ref_reward": int(await get_setting(s, "ref_reward", "50")),
+        "contests": await admin_contests(s),
+        "codes": await admin_codes(s),
+        "settings": {k: await cfg(s, k) for k in DEFAULTS},
     }
 
 
@@ -677,12 +880,6 @@ async def order_status(oid: int, b: StatusIn, _: User = Depends(admin_user), s: 
     return {"ok": True}
 
 
-@app.post("/api/admin/settings")
-async def settings_save(b: SettingsIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
-    await set_setting(s, "ref_reward", str(max(0, b.ref_reward)))
-    await set_setting(s, "require_kick", "1" if b.require_kick else "0")
-    await s.commit()
-    return {"ok": True}
 
 
 async def _num(s, stmt) -> int:
@@ -731,7 +928,7 @@ async def admin_users(q: str = "", sort: str = "new", _: User = Depends(admin_us
 
     orders, clicks, invited = await grp(Order.user_id), await grp(Click.user_id), await grp(User.referrer_id)
     return {"total": total, "users": [{
-        "id": u.id, "name": display(u), "kick": u.kick_name, "balance": u.balance,
+        "id": u.id, "name": display(u), "kick": u.kick_name, "balance": u.balance, "banned": bool(u.banned),
         "orders": orders.get(u.id, 0), "clicks": clicks.get(u.id, 0), "invited": invited.get(u.id, 0)} for u in users]}
 
 
@@ -747,7 +944,7 @@ async def admin_user_detail(uid: int, _: User = Depends(admin_user), s: AsyncSes
                               .group_by(Project.id, Project.name).order_by(func.count(Click.id).desc()))).all()
     f = "%d.%m.%Y %H:%M"
     return {
-        "user": {"id": u.id, "name": display(u), "kick": u.kick_name, "balance": u.balance, "created": u.created.strftime(f)},
+        "user": {"id": u.id, "name": display(u), "kick": u.kick_name, "balance": u.balance, "banned": bool(u.banned), "created": u.created.strftime(f)},
         "tx": [{"a": t.amount, "w": t.reason, "d": t.created.strftime(f)} for t in tx],
         "orders": [{"id": o.id, "item": o.item_name, "price": o.price, "status": o.status, "date": o.created.strftime(f)} for o in orders],
         "clicks": [{"name": n, "count": c, "last": d.strftime(f)} for n, c, d in clicks],
@@ -780,6 +977,67 @@ async def overlay_regen(_: User = Depends(admin_user), s: AsyncSession = Depends
     return {"ok": True}
 
 
+class ContestIn(BaseModel):
+    ico: str = "🎁"
+    title: str
+    descr: str = ""
+    prize: str = ""
+    coins: int = 0
+    winners: int = 1
+    minutes: int = 0
+    need_kick: bool = False
+    chat_id: str = ""
+    notify: bool = False
+
+
+def apply_contest(c, b: ContestIn):
+    c.ico, c.title, c.descr, c.prize = b.ico, b.title, b.descr, b.prize
+    c.coins, c.winners = max(0, b.coins), min(100, max(1, b.winners))
+    c.need_kick, c.chat_id = b.need_kick, b.chat_id.strip()
+
+
+@app.post("/api/admin/contests")
+async def contest_add(b: ContestIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    c = Contest(ends_at=datetime.utcnow() + timedelta(minutes=max(1, b.minutes or 10)))
+    apply_contest(c, b)
+    s.add(c)
+    await s.commit()
+    overlay_push({"type": "contest", "contest": overlay_contest_json(c, 0)})
+    if b.notify:
+        asyncio.create_task(broadcast_contest(c.id))
+    return {"id": c.id}
+
+
+@app.put("/api/admin/contests/{cid}")
+async def contest_edit(cid: int, b: ContestIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    c = await s.get(Contest, cid)
+    if not c or c.status != "active":
+        raise HTTPException(400, "Редактировать можно только идущий конкурс")
+    apply_contest(c, b)
+    if b.minutes > 0:
+        c.ends_at = datetime.utcnow() + timedelta(minutes=b.minutes)
+    await s.commit()
+    overlay_push({"type": "contest", "contest": overlay_contest_json(c, (await _counts(s, [cid])).get(cid, 0))})
+    return {"ok": True}
+
+
+@app.delete("/api/admin/contests/{cid}")
+async def contest_del(cid: int, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    await s.execute(delete(ContestEntry).where(ContestEntry.contest_id == cid))
+    await s.execute(delete(Contest).where(Contest.id == cid))
+    await s.commit()
+    overlay_push({"type": "contest_off", "id": cid})
+    return {"ok": True}
+
+
+@app.post("/api/admin/contests/{cid}/draw")
+async def contest_draw(cid: int, _: User = Depends(admin_user)):
+    names = await draw_contest(cid)
+    if names is None:
+        raise HTTPException(400, "Конкурс уже завершён")
+    return {"winners": names}
+
+
 # ---------- bot ----------
 async def bot_is_admin(s, uid):
     u = await s.get(User, uid)
@@ -791,24 +1049,33 @@ async def cmd_start(m: Message, command: CommandObject):
     async with Session() as s:
         existed = await s.get(User, m.from_user.id)
         u = await touch_user(s, m.from_user.id, m.from_user.username, m.from_user.first_name)
+        if u.banned:
+            return await m.answer("Аккаунт заблокирован.")
         arg = command.args or ""
         if arg.startswith("ref_") and not existed and u.referrer_id is None:
             rid = int(arg[4:]) if arg[4:].isdigit() else 0
-            if rid and rid != u.id and await s.get(User, rid):
+            ref = await s.get(User, rid) if rid else None
+            if ref and rid != u.id and not ref.banned:
                 u.referrer_id = rid
+                u.captcha_ok = False  # друг засчитается только после капчи
                 await s.commit()
-    rows = []
-    if WEBAPP_URL:
-        rows.append([InlineKeyboardButton(text="🚪 Войти в логово", web_app=WebAppInfo(url=WEBAPP_URL))])
-    rows.append([InlineKeyboardButton(text="📺 Смотреть стрим на Kick", url=KICK_CHANNEL)])
-    await m.answer("Добро пожаловать в «Фартовый фарм»! 🎰\nПромокоды партнёров, задания за монеты и магазин призов — всё внутри.\n\n📺 Стрим идёт на Kick — заходите смотреть!",
-                   reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        need_captcha = not u.captcha_ok
+    if need_captcha:
+        return await send_captcha(m.from_user.id)
+    await send_welcome(m.from_user.id)
 
 
 @dp.message(Command("stream"))
 async def cmd_stream(m: Message):
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📺 Смотреть на Kick", url=KICK_CHANNEL)]])
-    await m.answer("Стрим на Kick — заходите, там бонусы, розыгрыши и активности в эфире!", reply_markup=kb)
+    async with Session() as s:
+        L = await live_state(s)
+    if L["on"]:
+        txt = "🔴 Сейчас идёт стрим на Kick — заходите!" + (f"\nЗрителей: {L['viewers']}" if L.get("viewers") is not None else "")
+        btn = "🔴 Смотреть стрим"
+    else:
+        txt, btn = "⚫ Сейчас стрима нет. Подпишитесь на канал, чтобы не пропустить эфир!", "📺 Канал на Kick"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=btn, url=KICK_CHANNEL)]])
+    await m.answer(txt, reply_markup=kb)
 
 
 @dp.message(Command("kick"))
@@ -893,3 +1160,329 @@ async def cmd_broadcast(m: Message, command: CommandObject):
             pass
         await asyncio.sleep(0.06)
     await m.answer(f"Рассылка завершена: доставлено {ok} из {len(ids)}")
+
+
+# ======================= captcha, live, top, codes, settings, ban =======================
+CAPTCHAS: dict = {}
+CODE_TRIES: dict = {}
+LIVE = {"api": False, "viewers": None, "title": ""}
+_APP_TOKEN = {"v": "", "exp": 0.0}
+
+
+async def live_state(s):
+    mode = await cfg(s, "live_mode")
+    on = True if mode == "on" else False if mode == "off" else bool(LIVE.get("api"))
+    return {"on": on, "viewers": LIVE.get("viewers") if on else None, "title": LIVE.get("title", "") if on else "",
+            "auto": bool(KICK_ID and KICK_SECRET)}
+
+
+async def app_token(c: httpx.AsyncClient) -> str:
+    if _APP_TOKEN["v"] and _APP_TOKEN["exp"] > time.time() + 300:
+        return _APP_TOKEN["v"]
+    r = await c.post("https://id.kick.com/oauth/token", data={"grant_type": "client_credentials", "client_id": KICK_ID, "client_secret": KICK_SECRET})
+    r.raise_for_status()
+    j = r.json()
+    _APP_TOKEN["v"], _APP_TOKEN["exp"] = j["access_token"], time.time() + int(j.get("expires_in", 3600))
+    return _APP_TOKEN["v"]
+
+
+async def live_worker():
+    """Раз в минуту спрашивает у Kick, идёт ли стрим (нужны KICK_CLIENT_ID/SECRET)."""
+    while True:
+        try:
+            if KICK_ID and KICK_SECRET:
+                async with httpx.AsyncClient(timeout=15, headers={"User-Agent": KICK_UA}) as c:
+                    tok = await app_token(c)
+                    r = await c.get("https://api.kick.com/public/v1/channels", params={"slug": KICK_SLUG}, headers={"Authorization": f"Bearer {tok}"})
+                    r.raise_for_status()
+                data = r.json().get("data", [])
+                ch = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+                st = ch.get("stream") or {}
+                LIVE.update(api=bool(st.get("is_live")), viewers=st.get("viewer_count"), title=ch.get("stream_title") or "")
+        except Exception as e:
+            log.warning("live poll: %s", e)
+        await asyncio.sleep(60)
+
+
+@app.get("/api/live")
+async def api_live(user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    return {"live": await live_state(s), "code": await code_for(s, user)}
+
+
+# ---- captcha (бот) ----
+async def send_welcome(chat_id: int):
+    async with Session() as s:
+        coop = (await cfg(s, "coop_link")).strip()
+        L = await live_state(s)
+    rows = []
+    if WEBAPP_URL:
+        rows.append([InlineKeyboardButton(text="🚪 Войти в логово", web_app=WebAppInfo(url=WEBAPP_URL))])
+    rows.append([InlineKeyboardButton(text="🔴 Смотреть стрим — мы в эфире!" if L["on"] else "📺 Смотреть стрим на Kick", url=KICK_CHANNEL)])
+    if coop:
+        rows.append([InlineKeyboardButton(text="🤝 Сотрудничество", url=coop)])
+    tail = "\n\n🔴 Сейчас идёт стрим на Kick — заходите!" if L["on"] else "\n\n📺 Стрим идёт на Kick — заходите смотреть!"
+    await bot.send_message(chat_id, "Добро пожаловать в «Фартовый фарм»! 🎰\nПромокоды партнёров, задания за монеты, конкурсы и магазин призов — всё внутри." + tail,
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def send_captcha(uid: int):
+    st = CAPTCHAS.get(uid, {})
+    if st.get("block", 0) > time.time():
+        return await bot.send_message(uid, "Слишком много ошибок. Попробуйте /start через несколько минут.")
+    a, b = random.randint(2, 9), random.randint(2, 9)
+    opts = {a + b}
+    while len(opts) < 4:
+        opts.add(random.randint(3, 18))
+    opts = random.sample(sorted(opts), 4)
+    CAPTCHAS[uid] = {"ans": a + b, "exp": time.time() + 600, "tries": st.get("tries", 0)}
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=str(o), callback_data=f"cap:{o}") for o in opts]])
+    await bot.send_message(uid, f"🤖 Подтвердите, что вы человек.\nСколько будет {a} + {b}?", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("cap:"))
+async def cb_captcha(q: CallbackQuery):
+    uid = q.from_user.id
+    st = CAPTCHAS.get(uid)
+    if not st or st["exp"] < time.time():
+        CAPTCHAS.pop(uid, None)
+        return await q.answer("Время вышло — отправьте /start ещё раз", show_alert=True)
+    if q.data.split(":")[1] == str(st["ans"]):
+        CAPTCHAS.pop(uid, None)
+        notes = []
+        async with Session() as s:
+            u = await s.get(User, uid)
+            if u:
+                u.captcha_ok = True
+                notes = await try_pay_ref(s, u)
+                await s.commit()
+        await q.answer("Верно ✅")
+        try:
+            await q.message.edit_text("✅ Проверка пройдена!")
+        except Exception:
+            pass
+        for n in notes:
+            await notify(*n)
+        await send_welcome(uid)
+    else:
+        st["tries"] += 1
+        if st["tries"] >= 3:
+            st["block"], st["exp"] = time.time() + 300, 0
+            return await q.answer("Слишком много ошибок. Попробуйте /start через 5 минут.", show_alert=True)
+        await q.answer("Неверно, попробуйте ещё раз")
+
+
+# ---- топ приглашений ----
+async def season_start(s) -> datetime:
+    v = await get_setting(s, "season_start", "")
+    if not v:
+        v = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        await set_setting(s, "season_start", v)
+        await s.commit()
+    return datetime.strptime(v, "%Y-%m-%d %H:%M:%S")
+
+
+async def leaderboard(s, me_id=None, limit=10, with_ids=False):
+    since = await season_start(s)
+    B = aliased(User)
+    rows = (await s.execute(select(User.referrer_id, func.count()).where(
+        User.ref_paid.is_(True), User.ref_paid_at >= since, User.referrer_id.is_not(None),
+        User.referrer_id.not_in(select(B.id).where(B.banned.is_(True)))).group_by(User.referrer_id).order_by(func.count().desc()).limit(1000))).all()
+    ids = [r[0] for r in rows[:limit]]
+    users = {u.id: u for u in (await s.execute(select(User).where(User.id.in_(ids)))).scalars()} if ids else {}
+    top = []
+    for i, n in rows[:limit]:
+        item = {"name": pname(users[i]) if i in users else str(i), "count": n, "me": i == me_id}
+        if with_ids:
+            item["id"] = i
+        top.append(item)
+    mine = next(((k + 1, n) for k, (i, n) in enumerate(rows) if i == me_id), None)
+    return {"prizes": await cfg(s, "lb_prizes"), "since": since.strftime("%d.%m.%Y"), "list": top,
+            "me": {"rank": mine[0], "count": mine[1]} if mine else {"rank": None, "count": 0}}
+
+
+@app.post("/api/admin/season/new")
+async def season_new(_: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    lb = await leaderboard(s, None, 3, with_ids=True)
+    prizes = [x for x in (await cfg(s, "lb_prizes")).split("\n") if x.strip()]
+    lines, notes = [], []
+    for i, x in enumerate(lb["list"]):
+        pr = prizes[i] if i < len(prizes) else ""
+        lines.append(f"{i + 1}. {x['name']} (id {x['id']}) — {x['count']} друзей" + (f" — приз: {pr}" if pr else ""))
+        notes.append((x["id"], f"🏆 Вы заняли {i + 1} место в топе приглашений ({x['count']} друзей)!" + (f" Приз: {pr}." if pr else "") + " Администратор свяжется с вами."))
+    report = "🏁 Сезон топа приглашений завершён.\n" + ("\n".join(lines) if lines else "Участников не было.")
+    admins = await admin_ids(s)
+    await set_setting(s, "season_start", datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"))
+    await s.commit()
+    for a in admins:
+        await notify(a, report)
+    for n in notes:
+        await notify(*n)
+    return {"ok": True}
+
+
+# ---- настройки ----
+@app.post("/api/admin/settings")
+async def settings_save(b: SettingsIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    for k, v in b.values.items():
+        if k not in DEFAULTS:
+            continue
+        v = str(v).strip()
+        if k in ("ref_reward", "ref_daily_cap"):
+            v = str(max(0, int(v or 0)))
+        elif k in ("ref_need_kick", "require_kick", "watch_need_kick"):
+            v = "1" if v == "1" else "0"
+        elif k == "live_mode" and v not in ("auto", "on", "off"):
+            v = "auto"
+        elif k == "coop_link" and v and not v.startswith("http"):
+            v = "https://t.me/" + v.lstrip("@")
+        await set_setting(s, k, v[:190])
+    await s.commit()
+    return {"ok": True}
+
+
+# ---- бан ----
+class BanIn(BaseModel):
+    banned: bool
+
+
+@app.post("/api/admin/users/{uid}/ban")
+async def admin_ban(uid: int, b: BanIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    u = await s.get(User, uid)
+    if not u:
+        raise HTTPException(404, "Пользователь не найден")
+    if is_admin(u):
+        raise HTTPException(400, "Админа заблокировать нельзя")
+    u.banned = b.banned
+    await s.commit()
+    return {"ok": True}
+
+
+# ---- кодовые слова за просмотр ----
+class CodeClaimIn(BaseModel):
+    word: str
+
+
+class CodeAdminIn(BaseModel):
+    word: str = ""
+    coins: int = 50
+    minutes: int = 5
+
+
+async def active_codes(s):
+    return (await s.execute(select(StreamCode).where(StreamCode.ends_at > datetime.utcnow()).order_by(StreamCode.id.desc()))).scalars().all()
+
+
+async def code_for(s, user: User):
+    codes = await active_codes(s)
+    if not codes:
+        return None
+    claimed = set((await s.execute(select(CodeClaim.code_id).where(CodeClaim.user_id == user.id))).scalars())
+    for c in codes:
+        if c.id not in claimed:
+            return {"coins": c.coins, "left": left_sec(c)}
+    return None
+
+
+def code_overlay_json(c):
+    return {"id": c.id, "word": c.word, "coins": c.coins, "left": left_sec(c)}
+
+
+async def overlay_codes():
+    async with Session() as s:
+        return [code_overlay_json(c) for c in await active_codes(s)]
+
+
+async def admin_codes(s):
+    cs = (await s.execute(select(StreamCode).order_by(StreamCode.id.desc()).limit(20))).scalars().all()
+    ids = [c.id for c in cs]
+    claims = dict((await s.execute(select(CodeClaim.code_id, func.count()).where(CodeClaim.code_id.in_(ids)).group_by(CodeClaim.code_id))).all()) if ids else {}
+    return [{"id": c.id, "ico": "🎟", "word": c.word, "coins": c.coins, "left": left_sec(c), "claims": claims.get(c.id, 0)} for c in cs]
+
+
+async def do_claim(s, user: User, word: str) -> int:
+    now = time.time()
+    tries = [t for t in CODE_TRIES.get(user.id, []) if t > now - 60]
+    if len(tries) >= 6:
+        raise HTTPException(429, "Слишком много попыток — подождите минуту")
+    w = word.strip().upper()
+    c = (await s.execute(select(StreamCode).where(func.upper(StreamCode.word) == w, StreamCode.ends_at > datetime.utcnow()))).scalars().first() if w else None
+    if not c:
+        CODE_TRIES[user.id] = tries + [now]
+        raise HTTPException(400, "Неверное или устаревшее кодовое слово")
+    if await cfg(s, "watch_need_kick") == "1" and not user.kick_id:
+        raise HTTPException(400, "Для получения монет подключите Kick в профиле")
+    if (await s.execute(select(CodeClaim.id).where(CodeClaim.code_id == c.id, CodeClaim.user_id == user.id))).first():
+        raise HTTPException(400, "Вы уже вводили это слово")
+    s.add(CodeClaim(code_id=c.id, user_id=user.id))
+    await pay(s, user.id, c.coins, "Просмотр стрима: кодовое слово")
+    try:
+        await s.commit()
+    except Exception:
+        await s.rollback()
+        raise HTTPException(400, "Вы уже вводили это слово")
+    return c.coins
+
+
+@app.post("/api/code/claim")
+async def code_claim(b: CodeClaimIn, user: User = Depends(current_user), s: AsyncSession = Depends(get_session)):
+    coins = await do_claim(s, user, b.word)
+    return {"message": f"+{coins} монет за просмотр стрима! 🎉"}
+
+
+@app.post("/api/admin/codes")
+async def code_add(b: CodeAdminIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    word = (b.word.strip() or "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(6))).upper()[:40]
+    c = StreamCode(word=word, coins=max(0, b.coins), ends_at=datetime.utcnow() + timedelta(minutes=max(1, b.minutes or 5)))
+    s.add(c)
+    await s.commit()
+    overlay_push({"type": "code", "code": code_overlay_json(c)})
+    return {"id": c.id, "word": word}
+
+
+@app.put("/api/admin/codes/{cid}")
+async def code_edit(cid: int, b: CodeAdminIn, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    c = await s.get(StreamCode, cid)
+    if not c:
+        raise HTTPException(404)
+    if b.word.strip():
+        c.word = b.word.strip().upper()[:40]
+    c.coins = max(0, b.coins)
+    if b.minutes > 0:
+        c.ends_at = datetime.utcnow() + timedelta(minutes=b.minutes)
+    await s.commit()
+    overlay_push({"type": "code", "code": code_overlay_json(c)})
+    return {"ok": True}
+
+
+@app.delete("/api/admin/codes/{cid}")
+async def code_del(cid: int, _: User = Depends(admin_user), s: AsyncSession = Depends(get_session)):
+    await s.execute(delete(CodeClaim).where(CodeClaim.code_id == cid))
+    await s.execute(delete(StreamCode).where(StreamCode.id == cid))
+    await s.commit()
+    overlay_push({"type": "code_off", "id": cid})
+    return {"ok": True}
+
+
+# ---- команды бота: /code, /coop ----
+@dp.message(Command("code"))
+async def cmd_code(m: Message, command: CommandObject):
+    word = (command.args or "").strip()
+    if not word:
+        return await m.answer("Использование: /code СЛОВО — кодовое слово смотрите на стриме.")
+    async with Session() as s:
+        u = await touch_user(s, m.from_user.id, m.from_user.username, m.from_user.first_name)
+        try:
+            coins = await do_claim(s, u, word)
+        except HTTPException as e:
+            return await m.answer(f"⚠️ {e.detail}")
+    await m.answer(f"✅ Принято! +{coins} монет за просмотр стрима.")
+
+
+@dp.message(Command("coop"))
+async def cmd_coop(m: Message):
+    async with Session() as s:
+        link = (await cfg(s, "coop_link")).strip()
+    if not link:
+        return await m.answer("Контакт для сотрудничества пока не указан.")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🤝 Написать в личку", url=link)]])
+    await m.answer("🤝 По вопросам сотрудничества (реклама, партнёрки, коллаборации) пишите в личку:", reply_markup=kb)

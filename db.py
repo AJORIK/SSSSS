@@ -34,6 +34,9 @@ class User(Base):
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
     kick_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, unique=True)
     kick_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    captcha_ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    banned: Mapped[bool] = mapped_column(Boolean, default=False)
+    ref_paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
@@ -134,4 +137,50 @@ class Click(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
     project_id: Mapped[int] = mapped_column(Integer, index=True)
+    created: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Contest(Base):
+    """Конкурс (розыгрыш), создаётся в админке, идёт по таймеру."""
+    __tablename__ = "contests"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ico: Mapped[str] = mapped_column(String(16), default="🎁")
+    title: Mapped[str] = mapped_column(String(200))
+    descr: Mapped[str] = mapped_column(Text, default="")
+    prize: Mapped[str] = mapped_column(String(200), default="")  # текст приза, например «1000 ₽»
+    coins: Mapped[int] = mapped_column(Integer, default=0)  # монеты каждому победителю (автоматически)
+    winners: Mapped[int] = mapped_column(Integer, default=1)
+    ends_at: Mapped[datetime] = mapped_column(DateTime)
+    status: Mapped[str] = mapped_column(String(10), default="active")  # active | ended
+    need_kick: Mapped[bool] = mapped_column(Boolean, default=False)
+    chat_id: Mapped[str] = mapped_column(String(100), default="")  # канал/чат, на который нужно быть подписанным
+    created: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class ContestEntry(Base):
+    __tablename__ = "contest_entries"
+    __table_args__ = (UniqueConstraint("contest_id", "user_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    contest_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger)
+    won: Mapped[bool] = mapped_column(Boolean, default=False)
+    created: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class StreamCode(Base):
+    """Кодовое слово за просмотр стрима: показывается в эфире, зритель вводит его и получает монеты."""
+    __tablename__ = "stream_codes"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    word: Mapped[str] = mapped_column(String(40))
+    coins: Mapped[int] = mapped_column(Integer, default=50)
+    ends_at: Mapped[datetime] = mapped_column(DateTime)
+    created: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class CodeClaim(Base):
+    __tablename__ = "code_claims"
+    __table_args__ = (UniqueConstraint("code_id", "user_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code_id: Mapped[int] = mapped_column(Integer, index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger)
     created: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
