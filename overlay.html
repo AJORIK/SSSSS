@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Оверлей</title>
+<style>
+html,body{margin:0;background:transparent;overflow:hidden;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#fff}
+#alert{position:fixed;top:40px;left:50%;width:640px;margin-left:-320px;padding:22px 28px;border-radius:22px;border:3px solid #ffcf5a;
+background:linear-gradient(160deg,#3a1468,#12062a);box-shadow:0 0 30px rgba(255,200,80,.7),0 0 70px rgba(255,79,216,.6),inset 0 0 24px rgba(255,79,216,.4);
+transform:translateY(-220px);opacity:0;transition:transform .6s cubic-bezier(.2,1.3,.4,1),opacity .4s}
+#alert.on{transform:none;opacity:1}
+.tag{font-size:16px;font-weight:800;letter-spacing:3px;color:#ffcf5a;text-shadow:0 0 10px rgba(255,160,60,.9)}
+.who{font-size:44px;font-weight:900;line-height:1.1;margin:6px 0 2px;color:#fff;text-shadow:0 0 14px #c34bff;word-break:break-word}
+.what{font-size:26px;font-weight:700;color:#ffe9a8}
+.todo{margin-top:14px;padding:12px 14px;border-radius:14px;background:rgba(0,0,0,.35);font-size:22px;line-height:1.3}
+.todo b{display:block;font-size:14px;letter-spacing:2px;color:#7ff;margin-bottom:4px}
+#queue{position:fixed;left:24px;bottom:24px;width:420px;padding:14px 16px;border-radius:16px;border:2px solid #6b32b8;background:rgba(15,6,32,.82);
+box-shadow:0 0 20px rgba(181,54,240,.5);display:none}
+#queue h3{margin:0 0 8px;font-size:16px;letter-spacing:2px;color:#ffcf5a}
+#queue div.it{display:flex;gap:8px;padding:5px 0;border-top:1px solid #33204f;font-size:18px}
+#queue div.it:first-of-type{border-top:0}
+#queue div.it:nth-of-type(2){color:#ffe9a8;font-weight:800}
+#queue span.n{flex:none;color:#b9a8dc}
+#cw{position:fixed;top:40px;right:30px;width:360px;padding:16px 20px;border-radius:18px;border:3px solid #53fc18;background:linear-gradient(160deg,#10301a,#07120b);box-shadow:0 0 26px rgba(83,252,24,.55);display:none}
+#cw .ct{font-size:15px;font-weight:800;letter-spacing:3px;color:#53fc18}
+#cw .cn{font-size:26px;font-weight:900;margin:4px 0;word-break:break-word}
+#cw .cp{font-size:20px;font-weight:700;color:#ffe9a8}
+#cw .cc{font-size:46px;font-weight:900;margin-top:4px;font-variant-numeric:tabular-nums;text-shadow:0 0 14px #53fc18}
+#cw .cm{font-size:16px;color:#b9e8c5}
+#win{position:fixed;top:300px;left:50%;width:720px;margin-left:-360px;padding:26px 30px;border-radius:24px;border:3px solid #ffcf5a;text-align:center;background:linear-gradient(160deg,#3a1468,#12062a);box-shadow:0 0 40px rgba(255,200,80,.8),0 0 90px rgba(255,79,216,.6);transform:scale(.6);opacity:0;transition:transform .6s cubic-bezier(.2,1.3,.4,1),opacity .4s}
+#win.on{transform:none;opacity:1}
+#cdw{position:fixed;top:40px;left:30px;width:340px;padding:16px 20px;border-radius:18px;border:3px solid #7ff;background:linear-gradient(160deg,#0e2a3a,#06121a);box-shadow:0 0 26px rgba(120,255,255,.5);display:none}
+#cdw .ct{font-size:15px;font-weight:800;letter-spacing:3px;color:#7ff}
+#cdw .cn{font-size:40px;font-weight:900;letter-spacing:4px;margin:4px 0;word-break:break-all;text-shadow:0 0 14px #7ff}
+#cdw .cp{font-size:20px;font-weight:700;color:#ffe9a8}
+#cdw .cm{font-size:14px;color:#b9d8e8;margin-top:4px}
+</style></head><body>
+<div id="alert"><div class="tag">🛍 НОВАЯ ПОКУПКА</div><div class="who" id="who"></div><div class="what" id="what"></div><div class="todo" id="todo"><b>ЧТО ДЕЛАТЬ СТРИМЕРУ</b><span id="ins"></span></div></div>
+<div id="queue"><h3>ОЧЕРЕДЬ ЗАКАЗОВ</h3><div id="list"></div></div>
+<div id="cdw"><div class="ct">🎟 КОДОВОЕ СЛОВО</div><div class="cn" id="cdword"></div><div class="cp" id="cdcoins"></div><div class="cm" id="cdtime"></div><div class="cm">Введи в приложении (вкладка «Проекты») или в боте: /code СЛОВО</div></div>
+<div id="cw"><div class="ct">🎁 КОНКУРС</div><div class="cn" id="cn"></div><div class="cp" id="cp"></div><div class="cc" id="cc"></div><div class="cm" id="cm"></div></div>
+<div id="win"><div class="tag">🏆 ПОБЕДИТЕЛИ КОНКУРСА</div><div class="what" id="wt"></div><div class="who" id="wn" style="font-size:38px"></div></div>
+<script>
+var P=new URLSearchParams(location.search),KEY=P.get('key')||'',SOUND=P.get('sound')!=='0',SHOW=+(P.get('time')||15)*1000;
+var queue=[],pending=[],busy=false,ctx=null;
+function beep(){if(!SOUND)return;try{ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();[660,880,1175].forEach(function(f,i){var o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=f;o.type='sine';o.connect(g);g.connect(ctx.destination);var t=ctx.currentTime+i*.13;g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(.25,t+.02);g.gain.exponentialRampToValueAtTime(.0001,t+.22);o.start(t);o.stop(t+.25)})}catch(e){}}
+function renderQueue(){var q=document.getElementById('queue'),l=document.getElementById('list');l.innerHTML='';
+ pending.slice(0,5).forEach(function(o){var d=document.createElement('div');d.className='it';var a=document.createElement('span');a.className='n';a.textContent='#'+o.id;var b=document.createElement('span');b.textContent=o.user+' — '+o.item;d.appendChild(a);d.appendChild(b);l.appendChild(d)});
+ if(pending.length>5){var m=document.createElement('div');m.className='it';m.textContent='…и ещё '+(pending.length-5);l.appendChild(m)}
+ q.style.display=pending.length?'block':'none'}
+function showNext(){if(busy||!queue.length)return;busy=true;var o=queue.shift(),a=document.getElementById('alert');
+ document.getElementById('who').textContent=(o.ico||'🎁')+' '+o.user;document.getElementById('what').textContent='купил: '+o.item;
+ document.getElementById('ins').textContent=o.instruction||'Свяжитесь со зрителем и выдайте покупку.';
+ a.classList.add('on');beep();
+ setTimeout(function(){a.classList.remove('on');setTimeout(function(){busy=false;showNext()},700)},SHOW)}
+var CW={};
+function setC(c){c.end=Date.now()+c.left*1000;CW[c.id]=c}
+function renderC(){var k=Object.keys(CW),b=document.getElementById('cw');if(!k.length){b.style.display='none';return}var c=CW[k[0]];b.style.display='block';
+ document.getElementById('cn').textContent=c.title;document.getElementById('cp').textContent='🏆 '+c.win+' × '+c.prize+(c.coins?' + '+c.coins+' монет':'');
+ var s=Math.max(0,Math.round((c.end-Date.now())/1000)),m=Math.floor(s/60),x=s%60;document.getElementById('cc').textContent=(m<10?'0':'')+m+':'+(x<10?'0':'')+x;
+ document.getElementById('cm').textContent='Участников: '+c.count+' · заходи в приложение → «Конкурсы»'}
+setInterval(renderC,500);
+function showWin(e){var n=e.names&&e.names.length?e.names.join(' · '):'участников не было';document.getElementById('wn').textContent=n;
+ document.getElementById('wt').textContent=e.title+' — приз: '+e.prize+(e.coins?' + '+e.coins+' монет':'');var w=document.getElementById('win');w.classList.add('on');beep();
+ setTimeout(function(){w.classList.remove('on')},(+(P.get('wtime')||20))*1000)}
+var CDS={};
+function setCode(c){c.end=Date.now()+c.left*1000;CDS[c.id]=c}
+function renderCode(){var b=document.getElementById('cdw'),k=Object.keys(CDS).filter(function(i){return CDS[i].end>Date.now()});if(!k.length){b.style.display='none';return}var c=CDS[k[k.length-1]];b.style.display='block';document.getElementById('cdword').textContent=c.word;document.getElementById('cdcoins').textContent='+'+c.coins+' монет';var s=Math.max(0,Math.round((c.end-Date.now())/1000)),m=Math.floor(s/60),x=s%60;document.getElementById('cdtime').textContent='Осталось '+(m<10?'0':'')+m+':'+(x<10?'0':'')+x}
+setInterval(renderCode,500);
+function connect(){var es=new EventSource('/overlay/events?key='+encodeURIComponent(KEY));
+ es.onmessage=function(m){var e=JSON.parse(m.data);
+  if(e.type==='queue'){pending=e.orders;renderQueue();CW={};(e.contests||[]).forEach(setC);renderC();CDS={};(e.codes||[]).forEach(setCode);renderCode()}
+  else if(e.type==='contest'){setC(e.contest);renderC()}
+  else if(e.type==='contest_count'){if(CW[e.id]){CW[e.id].count=e.count;renderC()}}
+  else if(e.type==='contest_off'){delete CW[e.id];renderC()}
+  else if(e.type==='winners'){showWin(e)}
+  else if(e.type==='code'){setCode(e.code);renderCode()}
+  else if(e.type==='code_off'){delete CDS[e.id];renderCode()}
+  else if(e.type==='order'){if(!e.test)pending.push(e.order);renderQueue();queue.push(e.order);showNext()}
+  else if(e.type==='done'){pending=pending.filter(function(o){return o.id!==e.id});renderQueue()}};
+ es.onerror=function(){}}
+if(KEY)connect();
+</script></body></html>
